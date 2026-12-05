@@ -52,8 +52,120 @@ _DEFAULT_EFIVAR = "efivar"
 _DEFAULT_CSRUTIL = "csrutil"
 _DEFAULT_BPUTIL = "bputil"
 _DEFAULT_POWERSHELL = "powershell"
+_DEFAULT_SH = "sh"
+_DEFAULT_SHA1SUM = "sha1sum"
 
 _FIRMWARE_UI_TOKEN = "firmware_setup_ui_only"
+_MOK_PASSWORD_REQUIRED_TOKEN = "mok_password_credential_required"
+_MOK_PASSWORD_INVALID_TOKEN = "mok_password_credential_invalid"
+_MOK_FINGERPRINT_UNRESOLVED_TOKEN = "mok_sha1_fingerprint_unresolved"
+
+_SHA1_HEX_LENGTH = 40
+
+
+# ----------------------------------------------------------------------
+# MOK request scripts (MYT-643)
+#
+# 'mokutil --import' / '--delete' ask for the MOK password on the
+# terminal unless '--hash-file <file>' or '--root-pw' is given
+# (mokutil(1)).  The password comes from the caller's credential and is
+# never put on argv: it is written twice to mokutil's stdin for
+# 'mokutil --generate-hash' (mokutil(1): "Generate the password hash";
+# without the optional argument it reads the password -- twice, compared --
+# with get_password()/read_hidden_line(), which use getline() on stdin
+# when stdin is not a TTY: lcp/mokutil src/mokutil.c, src/util.c).  Its
+# stdout is the prompts followed by the crypt(3) hash line, so the last
+# whitespace-separated word is kept and written to a private (umask 077,
+# mktemp -d) hash file that is passed with '--hash-file' and removed
+# afterwards.  The hash never reaches the result's stdout.
+#
+# 'mokutil --delete' takes DER files (mokutil(1): "Collect the following
+# files and form a deleting request to shim.  The files must be in DER
+# format."), so reset_mok exports the enrolled keys with
+# 'mokutil --export' (one MOK-NNNN.der per key, written to the current
+# directory) into the private directory and picks the file whose SHA-1
+# equals the key's fingerprint ('SHA1 Fingerprint' in --list-enrolled is
+# the SHA-1 of the same certificate bytes: src/efi_x509.c
+# x509_calculate_fingerprint).
+# ----------------------------------------------------------------------
+
+
+_SH_MOK_HASH_FILE_STEPS = (
+    "if [ \"$rc\" -eq 0 ]; then\n"
+    "    mok_hash=$(\"$1\" --generate-hash)\n"
+    "    rc=$?\n"
+    "fi\n"
+    "if [ \"$rc\" -eq 0 ]; then\n"
+    "    mok_hash=${mok_hash##*[[:space:]]}\n"
+    "    case \"$mok_hash\" in\n"
+    "        \\$*) printf \"%s\\n\" \"$mok_hash\" > \"$work/mok.hash\"; rc=$? ;;\n"
+    "        *) echo \"mokutil --generate-hash did not print a password hash\" >&2; rc=1 ;;\n"
+    "    esac\n"
+    "fi\n"
+)
+
+# Arguments: $1 mokutil, $2 DER certificate path.
+_SH_MOK_IMPORT = (
+    "umask 077\n"
+    "work=$(mktemp -d) || exit 1\n"
+    "rc=0\n"
+    + _SH_MOK_HASH_FILE_STEPS +
+    "if [ \"$rc\" -eq 0 ]; then\n"
+    "    \"$1\" --import \"$2\" --hash-file \"$work/mok.hash\"\n"
+    "    rc=$?\n"
+    "fi\n"
+    "rm -rf \"$work\"\n"
+    "exit \"$rc\"\n"
+)
+
+# Arguments: $1 mokutil, $2 SHA-1 fingerprint (40 lower-case hex digits),
+# $3 sha1sum.
+_SH_MOK_DELETE_BY_FINGERPRINT = (
+    "umask 077\n"
+    "work=$(mktemp -d) || exit 1\n"
+    "mkdir \"$work/export\" && (cd \"$work/export\" && \"$1\" --export)\n"
+    "rc=$?\n"
+    "match=\"\"\n"
+    "if [ \"$rc\" -eq 0 ]; then\n"
+    "    for der in \"$work\"/export/MOK-*.der; do\n"
+    "        [ -f \"$der\" ] || continue\n"
+    "        sum=$(\"$3\" \"$der\") || { rc=1; break; }\n"
+    "        if [ \"${sum%% *}\" = \"$2\" ]; then match=\"$der\"; break; fi\n"
+    "    done\n"
+    "fi\n"
+    "if [ \"$rc\" -eq 0 ] && [ -z \"$match\" ]; then\n"
+    "    echo \"no exported MOK key has the SHA-1 fingerprint $2\" >&2\n"
+    "    rc=1\n"
+    "fi\n"
+    + _SH_MOK_HASH_FILE_STEPS +
+    "if [ \"$rc\" -eq 0 ]; then\n"
+    "    \"$1\" --delete \"$match\" --hash-file \"$work/mok.hash\"\n"
+    "    rc=$?\n"
+    "fi\n"
+    "rm -rf \"$work\"\n"
+    "exit \"$rc\"\n"
+)
+
+
+def _normalise_sha1_fingerprint(*, value: Optional[str]) -> Optional[str]:
+    """
+        Normalise a SHA-1 fingerprint to 40 lower-case hex digits.
+
+        :param value: A fingerprint such as mokutil prints it
+                      (``aa:bb:...``), with or without colons.
+
+        :returns: The normalised fingerprint, or ``None`` when ``value`` is
+                  not a SHA-1 fingerprint.
+    """
+    if value is None:
+        rtnval = None
+        return rtnval
+    compact = value.strip().replace(":", "").lower()
+    if len(compact) != _SHA1_HEX_LENGTH or any(c not in "0123456789abcdef" for c in compact):
+        rtnval = None
+        return rtnval
+    rtnval = compact
+    return rtnval
 
 
 UefiSecureBootActionStatus = ActionStatus
@@ -75,6 +187,10 @@ class UefiSecureBootManagerConfig(FeatureConfig):
         :param csrutil_path: Path to ``csrutil`` (macOS).
         :param bputil_path: Path to ``bputil`` (Apple Silicon macOS).
         :param powershell_path: Path to PowerShell (Windows).
+        :param sh_path: Path to ``sh`` (Linux; runs the MOK request
+                        scripts).
+        :param sha1sum_path: Path to ``sha1sum`` (Linux; matches exported
+                             MOK certificates to a fingerprint).
     """
     override_host_os: Optional[str] = None
     mokutil_path: str = _DEFAULT_MOKUTIL
@@ -82,6 +198,8 @@ class UefiSecureBootManagerConfig(FeatureConfig):
     csrutil_path: str = _DEFAULT_CSRUTIL
     bputil_path: str = _DEFAULT_BPUTIL
     powershell_path: str = _DEFAULT_POWERSHELL
+    sh_path: str = _DEFAULT_SH
+    sha1sum_path: str = _DEFAULT_SHA1SUM
 
 
 @dataclass
@@ -328,11 +446,17 @@ class UefiSecureBootManager(BaseFeatureManager):
     # Write verbs
     # ------------------------------------------------------------------
 
-    def enroll_mok_key(self, path: str) -> UefiSecureBootActionResult:
+    def enroll_mok_key(self, path: str, credential=None) -> UefiSecureBootActionResult:
         """
             Stage MOK enrollment from a certificate file.  Linux only;
             on macOS and Windows returns ``FAILED`` without invoking
             the runner.
+
+            The MOK password that MokManager asks for on the next boot
+            comes from ``credential``: it is hashed on the host with
+            ``mokutil --generate-hash`` (password on stdin) into a private
+            hash file passed as ``mokutil --import <path> --hash-file
+            <file>``; it never appears on argv (MYT-643).
 
             Idempotency: when the host's MOK list already contains a key
             whose fingerprint string is contained in the certificate
@@ -340,7 +464,13 @@ class UefiSecureBootManager(BaseFeatureManager):
             the certificate's fingerprint is possible), returns
             ``SKIPPED``.
 
-            :param path: Path to the certificate file.
+            :param path: Path to the DER certificate file.
+            :param credential: Required on Linux: an object with a
+                               ``.password`` (``str`` or ``bytes``), e.g.
+                               :class:`ccai.credentials.basiccredential.BasicCredential`.
+                               Without it a Linux enrollment returns
+                               ``FAILED`` (``mok_password_credential_required``)
+                               and runs nothing.
 
             :returns: The :class:`UefiSecureBootActionResult`.
         """
@@ -407,25 +537,45 @@ class UefiSecureBootManager(BaseFeatureManager):
                     )
                     return skipped
 
-        command = [self._typed_config.mokutil_path, "--import", path]
+        password_stdin, password_failure = self._resolve_mok_password_stdin(
+            credential=credential,
+        )
+        if password_failure is not None:
+            return password_failure
+
+        command = self._build_linux_enroll_command(path=path)
         rtnval = self._dispatch(
             command=command,
             detail=path,
+            stdin=password_stdin,
             operation="enroll_mok_key",
             requires_reboot=True,
             host_os=self._host_os,
         )
         return rtnval
 
-    def reset_mok(self, key_id: str) -> UefiSecureBootActionResult:
+    def reset_mok(self, key_id: str, credential=None) -> UefiSecureBootActionResult:
         """
             Stage MOK removal by fingerprint.  Linux only; on macOS and
             Windows returns ``FAILED``.
 
+            ``mokutil --delete`` takes DER files, so the enrolled keys are
+            exported (``mokutil --export``) into a private directory on the
+            host and the one whose SHA-1 matches the key's fingerprint is
+            passed as ``mokutil --delete <file> --hash-file <file>``; the
+            MOK password comes from ``credential`` as for
+            :meth:`enroll_mok_key` (MYT-643).
+
             Idempotency: when the fingerprint is absent from the MOK
             list, returns ``SKIPPED``.
 
-            :param key_id: Fingerprint or path identifier.
+            :param key_id: SHA-1 fingerprint (as ``mokutil --list-enrolled``
+                           prints it, colons optional) or the subject of an
+                           enrolled MOK key.
+            :param credential: Required on Linux: an object with a
+                               ``.password`` (``str`` or ``bytes``).
+                               Without it ``FAILED``
+                               (``mok_password_credential_required``).
 
             :returns: The :class:`UefiSecureBootActionResult`.
         """
@@ -467,17 +617,19 @@ class UefiSecureBootManager(BaseFeatureManager):
             )
             return rtnval
 
+        wanted_fingerprint = _normalise_sha1_fingerprint(value=key_id)
         existing = self._safe_list_enrolled_keys(slot="MOK")
         if existing is not None:
-            present = False
+            matched_key: Optional[UefiKeyInfo] = None
             for key in existing:
-                if key.fingerprint == key_id:
-                    present = True
+                if key.fingerprint == key_id or key.subject == key_id:
+                    matched_key = key
                     break
-                if key.subject == key_id:
-                    present = True
+                key_fingerprint = _normalise_sha1_fingerprint(value=key.fingerprint)
+                if wanted_fingerprint is not None and key_fingerprint == wanted_fingerprint:
+                    matched_key = key
                     break
-            if not present:
+            if matched_key is None:
                 skipped = self._wrap_result(
                     status=self.status_class.SKIPPED,
                     detail="MOK key not present",
@@ -486,11 +638,34 @@ class UefiSecureBootManager(BaseFeatureManager):
                     host_os=self._host_os,
                 )
                 return skipped
+            wanted_fingerprint = _normalise_sha1_fingerprint(value=matched_key.fingerprint)
 
-        command = [self._typed_config.mokutil_path, "--delete", key_id]
+        if wanted_fingerprint is None:
+            # The DER file to delete is found by its SHA-1; without one
+            # (an unreadable MOK list and a key_id that is not a SHA-1
+            # fingerprint, or a key listed without a SHA-1) nothing can
+            # be matched.
+            unresolved = self._wrap_result(
+                status=self.status_class.FAILED,
+                detail="no SHA-1 fingerprint could be resolved for MOK key {!r}".format(key_id),
+                command=None,
+                stderr=_MOK_FINGERPRINT_UNRESOLVED_TOKEN,
+                requires_reboot=False,
+                host_os=self._host_os,
+            )
+            return unresolved
+
+        password_stdin, password_failure = self._resolve_mok_password_stdin(
+            credential=credential,
+        )
+        if password_failure is not None:
+            return password_failure
+
+        command = self._build_linux_reset_command(fingerprint=wanted_fingerprint)
         rtnval = self._dispatch(
             command=command,
             detail=key_id,
+            stdin=password_stdin,
             operation="reset_mok",
             requires_reboot=True,
             host_os=self._host_os,
@@ -869,7 +1044,7 @@ class UefiSecureBootManager(BaseFeatureManager):
         path: str,
     ) -> Optional[list[str]]:
         if self._host_os == HOST_OS_LINUX:
-            rtnval = [self._typed_config.mokutil_path, "--import", path]
+            rtnval = self._build_linux_enroll_command(path=path)
         else:
             rtnval = None
         return rtnval
@@ -880,9 +1055,105 @@ class UefiSecureBootManager(BaseFeatureManager):
         key_id: str,
     ) -> Optional[list[str]]:
         if self._host_os == HOST_OS_LINUX:
-            rtnval = [self._typed_config.mokutil_path, "--delete", key_id]
+            # Dry-run reads nothing, so a key given by subject is shown
+            # as it was passed.
+            fingerprint = _normalise_sha1_fingerprint(value=key_id)
+            if fingerprint is None:
+                fingerprint = key_id
+            rtnval = self._build_linux_reset_command(fingerprint=fingerprint)
         else:
             rtnval = None
+        return rtnval
+
+    def _build_linux_enroll_command(self, *, path: str) -> list[str]:
+        """
+            Build the argv of the MOK import request (MYT-643):
+            ``sh -c <script> sh <mokutil> <path>``; the password arrives on
+            stdin.
+
+            :param path: DER certificate path.
+
+            :returns: The argv list.
+        """
+        rtnval = [
+            self._typed_config.sh_path,
+            "-c",
+            _SH_MOK_IMPORT,
+            self._typed_config.sh_path,
+            self._typed_config.mokutil_path,
+            path,
+        ]
+        return rtnval
+
+    def _build_linux_reset_command(self, *, fingerprint: str) -> list[str]:
+        """
+            Build the argv of the MOK delete request (MYT-643):
+            ``sh -c <script> sh <mokutil> <sha1> <sha1sum>``; the password
+            arrives on stdin.
+
+            :param fingerprint: SHA-1 fingerprint, 40 lower-case hex digits.
+
+            :returns: The argv list.
+        """
+        rtnval = [
+            self._typed_config.sh_path,
+            "-c",
+            _SH_MOK_DELETE_BY_FINGERPRINT,
+            self._typed_config.sh_path,
+            self._typed_config.mokutil_path,
+            fingerprint,
+            self._typed_config.sha1sum_path,
+        ]
+        return rtnval
+
+    def _resolve_mok_password_stdin(self, *, credential):
+        """
+            Turn the caller's credential into the stdin of
+            ``mokutil --generate-hash``: the password twice, one per line
+            (it asks for the password and then for it again).
+
+            :param credential: An object with ``.password`` (``str`` or
+                               ``bytes``), or ``None``.
+
+            :returns: A tuple ``(stdin_text, None)``, or ``(None,
+                      failed_result)`` when the credential is missing or
+                      its password cannot be sent (empty, not UTF-8, or
+                      containing a line break).
+        """
+        password = None
+        if credential is not None:
+            password = getattr(credential, "password", None)
+        if isinstance(password, bytes):
+            try:
+                password = password.decode("utf-8")
+            except UnicodeDecodeError:
+                password = ""
+
+        if password is None:
+            failed = self._wrap_result(
+                status=self.status_class.FAILED,
+                detail="a credential with the MOK password is required (mokutil asks for it otherwise)",
+                command=None,
+                stderr=_MOK_PASSWORD_REQUIRED_TOKEN,
+                requires_reboot=False,
+                host_os=self._host_os,
+            )
+            rtnval = (None, failed)
+            return rtnval
+
+        if not isinstance(password, str) or len(password) == 0 or "\n" in password or "\r" in password:
+            failed = self._wrap_result(
+                status=self.status_class.FAILED,
+                detail="the MOK password must be non-empty UTF-8 text without line breaks",
+                command=None,
+                stderr=_MOK_PASSWORD_INVALID_TOKEN,
+                requires_reboot=False,
+                host_os=self._host_os,
+            )
+            rtnval = (None, failed)
+            return rtnval
+
+        rtnval = ("{0}\n{0}\n".format(password), None)
         return rtnval
 
     def _wrap_result(

@@ -11,6 +11,7 @@
     ``"Linux"``, ``"Darwin"``, ``"Windows"``.
 """
 
+import base64
 import json
 
 from dataclasses import dataclass, field
@@ -85,6 +86,23 @@ def _fail(stderr: str = "boom", exit_code: int = 1, stdout: str = "") -> RunResu
 # ----------------------------------------------------------------------
 # Sample outputs
 # ----------------------------------------------------------------------
+
+
+def _sh_encode_argv(full_path: str) -> list:
+    """
+        MYT-194 / D38: the base64 read channel (``read_esp_file`` and the
+        write idempotency probe).
+    """
+    rtnval = ["sh", "-c", '"$1" < "$2"', "sh", "base64", full_path]
+    return rtnval
+
+
+def _sh_decode_argv(full_path: str) -> list:
+    """
+        MYT-194 / D38: the base64 write channel.
+    """
+    rtnval = ["sh", "-c", '"$1" --decode > "$2"', "sh", "base64", full_path]
+    return rtnval
 
 
 _FINDMNT_JSON_MOUNTED = json.dumps({
@@ -733,26 +751,86 @@ def test_list_esp_contents_raises_when_unmounted():
     return
 
 
-def test_read_esp_file_linux_invokes_cat_and_returns_content():
+def test_read_esp_file_linux_reads_through_base64_and_returns_content():
     """
-        Linux ``read_esp_file`` delegates to ``cat <full_path>`` and
-        returns a populated :class:`UefiEspFileContent`.
+        D38 / MYT-194: Linux ``read_esp_file`` reads ``<full_path>`` as
+        base64 (``sh -c '"$1" < "$2"' sh base64 <path>``) and returns a
+        populated :class:`UefiEspFileContent`.
     """
     runner = _MockCommandRunner()
     runner.results[("findmnt", "/boot/efi", "--json")] = _ok(
         stdout=_FINDMNT_JSON_MOUNTED,
     )
     runner.results[("lsblk", "-f", "--json")] = _ok(stdout=_LSBLK_JSON)
-    runner.results[("cat", "/boot/efi/EFI/BOOT/grub.cfg")] = _ok(
-        stdout="set timeout=5\nmenuentry default {}\n",
+    runner.results[tuple(_sh_encode_argv("/boot/efi/EFI/BOOT/grub.cfg"))] = _ok(
+        stdout=base64.encodebytes(b"set timeout=5\nmenuentry default {}\n").decode("ascii"),
     )
     config = UefiEspManagerConfig(override_host_os="Linux")
     manager = UefiEspManager(runner=runner, config=config)
 
     content = manager.read_esp_file(path="/EFI/BOOT/grub.cfg")
     testbase.assert_equal(content.is_text, True)
-    testbase.assert_equal("menuentry" in content.content.decode("utf-8"), True)
+    testbase.assert_equal(content.content, b"set timeout=5\nmenuentry default {}\n")
     testbase.assert_equal(content.encoding, "utf-8")
+    return
+
+
+def test_read_esp_file_linux_returns_binary_content_byte_for_byte():
+    """
+        D38 / MYT-194: an EFI image read through the base64 channel comes
+        back byte for byte (no text decoding of the runner's stdout).
+    """
+    image = b"MZ\x90\x00\x03\x00\xff\xfe\x00\x00PE\x00\x00\r\n\x1a"
+    runner = _MockCommandRunner()
+    runner.results[("findmnt", "/boot/efi", "--json")] = _ok(
+        stdout=_FINDMNT_JSON_MOUNTED,
+    )
+    runner.results[("lsblk", "-f", "--json")] = _ok(stdout=_LSBLK_JSON)
+    runner.results[tuple(_sh_encode_argv("/boot/efi/EFI/BOOT/BOOTX64.EFI"))] = _ok(
+        stdout=base64.encodebytes(image).decode("ascii"),
+    )
+    config = UefiEspManagerConfig(override_host_os="Linux")
+    manager = UefiEspManager(runner=runner, config=config)
+
+    content = manager.read_esp_file(path="/EFI/BOOT/BOOTX64.EFI")
+    testbase.assert_equal(content.content, image)
+    testbase.assert_equal(content.is_text, False)
+    testbase.assert_equal(runner.calls[-1]["elevated"], False)
+    cat_calls = [c for c in runner.calls if c["args"][0] == "cat"]
+    testbase.assert_equal(cat_calls, [])
+    return
+
+
+def test_read_esp_file_windows_reads_through_base64():
+    """
+        D38 / MYT-194: Windows ``read_esp_file`` reads the file with
+        ``ReadAllBytes`` and prints it as base64 (no ``Get-Content``).
+    """
+    image = b"\x00\x01\xff\xfePE"
+    read_command = (
+        "[System.Convert]::ToBase64String("
+        "[System.IO.File]::ReadAllBytes('S:\\EFI\\BOOT\\BOOTX64.EFI'))"
+    )
+    runner = _MockCommandRunner()
+    partition_command = (
+        "Get-Partition | Where-Object { $_.Type -eq 'System' } | ConvertTo-Json"
+    )
+    runner.results[
+        ("powershell", "-NoProfile", "-Command", partition_command)
+    ] = _ok(stdout=_GET_PARTITION_JSON)
+    runner.results[
+        ("powershell", "-NoProfile", "-Command", "Get-Volume | ConvertTo-Json")
+    ] = _ok(stdout=_GET_VOLUME_JSON)
+    runner.results[
+        ("powershell", "-NoProfile", "-Command", read_command)
+    ] = _ok(stdout=base64.b64encode(image).decode("ascii") + "\r\n")
+    config = UefiEspManagerConfig(override_host_os="Windows")
+    manager = UefiEspManager(runner=runner, config=config)
+
+    content = manager.read_esp_file(path="/EFI/BOOT/BOOTX64.EFI")
+    testbase.assert_equal(content.content, image)
+    get_content_calls = [c for c in runner.calls if "Get-Content" in (c["args"][-1] or "")]
+    testbase.assert_equal(get_content_calls, [])
     return
 
 
@@ -781,17 +859,17 @@ def test_read_esp_file_raises_when_unmounted():
 # ----------------------------------------------------------------------
 
 
-def test_write_esp_file_linux_invokes_tee_with_stdin_payload():
+def test_write_esp_file_linux_sends_text_through_base64_too():
     """
-        Linux ``write_esp_file`` delegates to ``tee <path>`` with the
-        payload forwarded as stdin.
+        D38 / MYT-194: Linux ``write_esp_file`` sends text content through
+        the same base64 channel as binary content (``tee`` is not used).
     """
     runner = _MockCommandRunner(default_result=_ok())
     runner.results[("findmnt", "/boot/efi", "--json")] = _ok(
         stdout=_FINDMNT_JSON_MOUNTED,
     )
     runner.results[("lsblk", "-f", "--json")] = _ok(stdout=_LSBLK_JSON)
-    runner.results[("cat", "/boot/efi/EFI/BOOT/test.cfg")] = _fail()
+    runner.results[tuple(_sh_encode_argv("/boot/efi/EFI/BOOT/test.cfg"))] = _fail()
     config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
     manager = UefiEspManager(runner=runner, config=config)
 
@@ -799,13 +877,14 @@ def test_write_esp_file_linux_invokes_tee_with_stdin_payload():
     result = manager.write_esp_file(path="/EFI/BOOT/test.cfg", content=payload)
     testbase.assert_equal(result.status, UefiEspActionStatus.SUCCESS)
 
-    write_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    write_calls = [
+        c for c in runner.calls if c["args"] == _sh_decode_argv("/boot/efi/EFI/BOOT/test.cfg")
+    ]
     testbase.assert_equal(len(write_calls), 1)
-    testbase.assert_equal(
-        write_calls[0]["args"], ["tee", "/boot/efi/EFI/BOOT/test.cfg"],
-    )
-    testbase.assert_equal(write_calls[0]["stdin"], "new contents\n")
+    testbase.assert_equal(base64.b64decode(write_calls[0]["stdin"]), payload)
     testbase.assert_equal(write_calls[0]["elevated"], True)
+    tee_calls = [c for c in runner.calls if c["args"][0] in ("tee", "cat")]
+    testbase.assert_equal(tee_calls, [])
     return
 
 
@@ -819,8 +898,9 @@ def test_write_esp_file_skipped_when_bytes_match():
         stdout=_FINDMNT_JSON_MOUNTED,
     )
     runner.results[("lsblk", "-f", "--json")] = _ok(stdout=_LSBLK_JSON)
-    runner.results[("cat", "/boot/efi/EFI/BOOT/test.cfg")] = _ok(
-        stdout="same contents\n",
+    # D38 / MYT-194: the probe reads the existing file as base64.
+    runner.results[tuple(_sh_encode_argv("/boot/efi/EFI/BOOT/test.cfg"))] = _ok(
+        stdout=base64.encodebytes(b"same contents\n").decode("ascii"),
     )
     config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
     manager = UefiEspManager(runner=runner, config=config)
@@ -828,8 +908,36 @@ def test_write_esp_file_skipped_when_bytes_match():
     payload = b"same contents\n"
     result = manager.write_esp_file(path="/EFI/BOOT/test.cfg", content=payload)
     testbase.assert_equal(result.status, UefiEspActionStatus.SKIPPED)
-    write_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    write_calls = [
+        c for c in runner.calls if c["args"] == _sh_decode_argv("/boot/efi/EFI/BOOT/test.cfg")
+    ]
     testbase.assert_equal(write_calls, [])
+    return
+
+
+def test_write_esp_file_text_with_crlf_is_not_skipped_against_lf_file():
+    """
+        D38 / MYT-194: the probe compares exact bytes, so a CRLF payload is
+        written over an LF file instead of being taken as identical.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("findmnt", "/boot/efi", "--json")] = _ok(
+        stdout=_FINDMNT_JSON_MOUNTED,
+    )
+    runner.results[("lsblk", "-f", "--json")] = _ok(stdout=_LSBLK_JSON)
+    runner.results[tuple(_sh_encode_argv("/boot/efi/EFI/BOOT/test.cfg"))] = _ok(
+        stdout=base64.encodebytes(b"line\n").decode("ascii"),
+    )
+    config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config)
+
+    result = manager.write_esp_file(path="/EFI/BOOT/test.cfg", content=b"line\r\n")
+    testbase.assert_equal(result.status, UefiEspActionStatus.SUCCESS)
+    write_calls = [
+        c for c in runner.calls if c["args"] == _sh_decode_argv("/boot/efi/EFI/BOOT/test.cfg")
+    ]
+    testbase.assert_equal(len(write_calls), 1)
+    testbase.assert_equal(base64.b64decode(write_calls[0]["stdin"]), b"line\r\n")
     return
 
 
@@ -850,7 +958,7 @@ def test_write_esp_file_returns_failed_when_unmounted():
     testbase.assert_equal(result.status, UefiEspActionStatus.FAILED)
     testbase.assert_equal("not mounted" in (result.detail or ""), True)
 
-    write_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    write_calls = [c for c in runner.calls if c["args"][0] in ("tee", "sh")]
     testbase.assert_equal(write_calls, [])
     return
 
@@ -869,7 +977,7 @@ def test_write_esp_file_dry_run_short_circuits():
     )
     testbase.assert_equal(result.status, UefiEspActionStatus.DRY_RUN)
     testbase.assert_equal(runner.calls, [])
-    testbase.assert_equal(result.command[0], "tee")
+    testbase.assert_equal(result.command, _sh_decode_argv("/boot/efi/EFI/BOOT/test.cfg"))
     return
 
 
@@ -952,7 +1060,7 @@ def test_path_normalisation_converts_backslashes_on_linux():
         stdout=_FINDMNT_JSON_MOUNTED,
     )
     runner.results[("lsblk", "-f", "--json")] = _ok(stdout=_LSBLK_JSON)
-    runner.results[("cat", "/boot/efi/EFI/Microsoft/Boot/bootmgfw.efi")] = _fail()
+    runner.results[tuple(_sh_encode_argv("/boot/efi/EFI/Microsoft/Boot/bootmgfw.efi"))] = _fail()
     config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
     manager = UefiEspManager(runner=runner, config=config)
 
@@ -961,9 +1069,12 @@ def test_path_normalisation_converts_backslashes_on_linux():
         content=b"data",
     )
     testbase.assert_equal(result.status, UefiEspActionStatus.SUCCESS)
-    write_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    write_calls = [
+        c for c in runner.calls
+        if c["args"][:3] == _sh_decode_argv("")[:3]
+    ]
     testbase.assert_equal(
-        write_calls[0]["args"][1],
+        write_calls[0]["args"][-1],
         "/boot/efi/EFI/Microsoft/Boot/bootmgfw.efi",
     )
     return
@@ -994,7 +1105,7 @@ def test_path_normalisation_converts_forward_slashes_on_windows():
 
     write_calls = [
         c for c in runner.calls
-        if "Set-Content" in (c["args"][-1] or "")
+        if "WriteAllBytes" in (c["args"][-1] or "")
     ]
     testbase.assert_equal(len(write_calls) >= 1, True)
     testbase.assert_equal(
@@ -1116,4 +1227,393 @@ def test_parse_get_partition_json_filters_type_system():
     manager = UefiEspManager(runner=runner, config=config)
     info = manager.get_esp_info()
     testbase.assert_equal(info.size_bytes, 536870912)
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression tests: Mythos scan, December 2026
+# ----------------------------------------------------------------------
+
+
+@dataclass
+class _MountTrackingRunner:
+    """
+        ``ICommandRunner`` stand-in that behaves like a Linux host for the
+        mount verbs: ``findmnt`` succeeds only for a path that is really
+        mounted, ``mount`` / ``umount`` change what is mounted, and
+        ``cat`` reports a missing file.  Every other command succeeds
+        with empty output.
+    """
+
+    mounted: dict = field(default_factory=dict)
+    calls: list = field(default_factory=list)
+
+    def run(
+        self,
+        args: list,
+        *,
+        elevated: bool = False,
+        cwd: Optional[str] = None,
+        env: Optional[dict] = None,
+        stdin: Optional[str] = None,
+        timeout: Optional[float] = None,
+        on_output: Optional[Callable[[str], None]] = None,
+        on_error: Optional[Callable[[str], None]] = None,
+        capture_output: bool = True,
+    ) -> RunResult:
+        call_record = {
+            "args": list(args),
+            "elevated": elevated,
+            "stdin": stdin,
+        }
+        self.calls.append(call_record)
+
+        tool = args[0]
+        if tool == "findmnt":
+            target = args[1]
+            if target not in self.mounted:
+                rtnval = _fail(stderr="")
+            elif "--json" in args:
+                payload = json.dumps({
+                    "filesystems": [
+                        {
+                            "target": target,
+                            "source": self.mounted[target],
+                            "fstype": "vfat",
+                        },
+                    ],
+                })
+                rtnval = _ok(stdout=payload)
+            else:
+                rtnval = _ok(stdout=target)
+        elif tool == "mount":
+            self.mounted[args[-1]] = "/dev/sda1"
+            rtnval = _ok()
+        elif tool == "umount":
+            self.mounted.pop(args[-1], None)
+            rtnval = _ok()
+        elif tool == "sh" and args[2] == '"$1" < "$2"':
+            rtnval = _fail(stderr="No such file or directory")
+        else:
+            rtnval = _ok()
+        return rtnval
+
+
+def test_mount_esp_linux_custom_mountpoint_is_used_by_later_verbs():
+    """
+        MYT-487: after ``mount_esp("/mnt/esp")`` the manager reports the
+        ESP as mounted, the file verbs work under that mountpoint, and
+        ``unmount_esp("/mnt/esp")`` really unmounts it.
+    """
+    runner = _MountTrackingRunner()
+    config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config)
+
+    mount_result = manager.mount_esp(mountpoint="/mnt/esp")
+    testbase.assert_equal(mount_result.status, UefiEspActionStatus.SUCCESS)
+    testbase.assert_equal(manager.is_esp_mounted(), True)
+    testbase.assert_equal(manager.get_esp_info().mountpoint, "/mnt/esp")
+
+    write_result = manager.write_esp_file(path="EFI/x.txt", content=b"hi")
+    testbase.assert_equal(write_result.status, UefiEspActionStatus.SUCCESS)
+    write_calls = [c for c in runner.calls if c["args"] == _sh_decode_argv("/mnt/esp/EFI/x.txt")]
+    testbase.assert_equal(len(write_calls), 1)
+
+    unmount_result = manager.unmount_esp(mountpoint="/mnt/esp")
+    testbase.assert_equal(unmount_result.status, UefiEspActionStatus.SUCCESS)
+    umount_calls = [c for c in runner.calls if c["args"][0] == "umount"]
+    testbase.assert_equal(len(umount_calls), 1)
+    testbase.assert_equal(umount_calls[0]["args"], ["umount", "/mnt/esp"])
+
+    # Nothing is mounted any more, and the probe is back on the default.
+    testbase.assert_equal(manager.is_esp_mounted(), False)
+    testbase.assert_equal(runner.calls[-1]["args"], ["findmnt", "/boot/efi"])
+    return
+
+
+def test_unmount_esp_linux_probes_the_mountpoint_it_was_given():
+    """
+        MYT-487: ``unmount_esp("/mnt/esp")`` unmounts an ESP that some
+        other process mounted there, instead of answering ``SKIPPED``
+        because nothing is mounted at the default ``/boot/efi``.
+    """
+    runner = _MountTrackingRunner(mounted={"/mnt/esp": "/dev/sda1"})
+    config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config)
+
+    result = manager.unmount_esp(mountpoint="/mnt/esp")
+    testbase.assert_equal(result.status, UefiEspActionStatus.SUCCESS)
+    umount_calls = [c for c in runner.calls if c["args"][0] == "umount"]
+    testbase.assert_equal(len(umount_calls), 1)
+    testbase.assert_equal(umount_calls[0]["args"], ["umount", "/mnt/esp"])
+    return
+
+
+def test_mount_esp_linux_skipped_when_already_mounted_at_custom_mountpoint():
+    """
+        MYT-487: ``mount_esp("/mnt/esp")`` is ``SKIPPED`` when the ESP is
+        already mounted there, and the manager then works with that
+        mountpoint.
+    """
+    runner = _MountTrackingRunner(mounted={"/mnt/esp": "/dev/sda1"})
+    config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config)
+
+    result = manager.mount_esp(mountpoint="/mnt/esp")
+    testbase.assert_equal(result.status, UefiEspActionStatus.SKIPPED)
+    mount_calls = [c for c in runner.calls if c["args"][0] == "mount"]
+    testbase.assert_equal(mount_calls, [])
+    testbase.assert_equal(manager.is_esp_mounted(), True)
+    return
+
+
+def test_write_and_delete_esp_file_reject_parent_directory_segments():
+    """
+        MYT-672: a path with a ``..`` segment returns ``FAILED`` with the
+        stable token and invokes no command, in either slash direction.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("findmnt", "/boot/efi", "--json")] = _ok(
+        stdout=_FINDMNT_JSON_MOUNTED,
+    )
+    config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config)
+
+    write_result = manager.write_esp_file(
+        path="../../etc/cron.d/x", content=b"data",
+    )
+    delete_result = manager.delete_esp_file(path="EFI\\..\\..\\etc\\passwd")
+
+    testbase.assert_equal(write_result.status, UefiEspActionStatus.FAILED)
+    testbase.assert_equal(delete_result.status, UefiEspActionStatus.FAILED)
+    testbase.assert_equal(write_result.stderr, "esp_path_escapes_mountpoint")
+    testbase.assert_equal(delete_result.stderr, "esp_path_escapes_mountpoint")
+    testbase.assert_equal(
+        "esp_path_escapes_mountpoint" in (write_result.detail or ""), True,
+    )
+    testbase.assert_equal(runner.calls, [])
+    return
+
+
+def test_write_and_delete_esp_file_reject_parent_directory_segments_in_dry_run():
+    """
+        MYT-672: the rejection also applies in dry-run, so no would-be
+        command naming a location outside the ESP is recorded.
+    """
+    runner = _MockCommandRunner()
+    config = UefiEspManagerConfig(override_host_os="Windows", dry_run=True)
+    manager = UefiEspManager(runner=runner, config=config)
+
+    write_result = manager.write_esp_file(
+        path="..\\..\\Windows\\System32\\x.dll", content=b"data",
+    )
+    delete_result = manager.delete_esp_file(path="../Windows/x")
+
+    testbase.assert_equal(write_result.status, UefiEspActionStatus.FAILED)
+    testbase.assert_equal(delete_result.status, UefiEspActionStatus.FAILED)
+    testbase.assert_equal(write_result.command, None)
+    testbase.assert_equal(delete_result.command, None)
+    testbase.assert_equal(runner.calls, [])
+    return
+
+
+def test_read_verbs_raise_for_parent_directory_segments():
+    """
+        MYT-672: ``read_esp_file`` and ``list_esp_contents`` raise
+        ``UefiEspQueryError`` for a path with a ``..`` segment and invoke
+        no command.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("findmnt", "/boot/efi", "--json")] = _ok(
+        stdout=_FINDMNT_JSON_MOUNTED,
+    )
+    config = UefiEspManagerConfig(override_host_os="Linux")
+    manager = UefiEspManager(runner=runner, config=config)
+
+    read_raised = False
+    try:
+        manager.read_esp_file(path="../../etc/shadow")
+    except UefiEspQueryError:
+        read_raised = True
+
+    list_raised = False
+    try:
+        manager.list_esp_contents(path="/EFI/../..")
+    except UefiEspQueryError:
+        list_raised = True
+
+    testbase.assert_equal(read_raised, True)
+    testbase.assert_equal(list_raised, True)
+    testbase.assert_equal(runner.calls, [])
+    return
+
+
+def test_esp_paths_with_dots_in_names_are_still_accepted():
+    """
+        MYT-672 guard: only a whole ``..`` segment is rejected; names
+        that merely contain dots are ordinary files.
+    """
+    runner = _MockCommandRunner()
+    config = UefiEspManagerConfig(override_host_os="Linux", dry_run=True)
+    manager = UefiEspManager(runner=runner, config=config)
+
+    result = manager.delete_esp_file(path="/EFI/BOOT/grub..cfg.bak")
+    testbase.assert_equal(result.status, UefiEspActionStatus.DRY_RUN)
+    testbase.assert_equal(
+        result.command, ["rm", "-f", "/boot/efi/EFI/BOOT/grub..cfg.bak"],
+    )
+    return
+
+
+def test_windows_esp_path_single_quote_is_escaped():
+    """
+        MYT-672: an apostrophe in a path stays inside its PowerShell
+        single-quoted literal (the quote is doubled).
+    """
+    runner = _MockCommandRunner()
+    config = UefiEspManagerConfig(override_host_os="Windows", dry_run=True)
+    manager = UefiEspManager(runner=runner, config=config)
+
+    delete_result = manager.delete_esp_file(path="EFI/it's.cfg")
+    write_result = manager.write_esp_file(path="EFI/it's.cfg", content=b"x")
+
+    testbase.assert_equal(
+        delete_result.command[-1],
+        "Remove-Item -LiteralPath 'S:\\EFI\\it''s.cfg' -Force",
+    )
+    testbase.assert_equal(
+        "WriteAllBytes('S:\\EFI\\it''s.cfg', " in write_result.command[-1], True,
+    )
+    return
+
+
+_BINARY_PAYLOAD = b"MZ\x90\x00\x03\x00\xff\xfe\x00\x00PE\x00\x00"
+_BINARY_PATH = "/boot/efi/EFI/BOOT/BOOTX64.EFI"
+_SH_DECODE_ARGV = ["sh", "-c", '"$1" --decode > "$2"', "sh", "base64", _BINARY_PATH]
+_SH_ENCODE_ARGV = ["sh", "-c", '"$1" < "$2"', "sh", "base64", _BINARY_PATH]
+
+
+def test_write_esp_file_linux_sends_non_utf8_content_as_base64():
+    """
+        MYT-194: content that is not valid UTF-8 is sent to the host as
+        base64 text (which a text-mode runner can carry) and decoded
+        there; ``tee`` and ``cat`` are not used for it.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("findmnt", "/boot/efi", "--json")] = _ok(
+        stdout=_FINDMNT_JSON_MOUNTED,
+    )
+    runner.results[("lsblk", "-f", "--json")] = _ok(stdout=_LSBLK_JSON)
+    runner.results[tuple(_SH_ENCODE_ARGV)] = _fail(stderr="No such file")
+    config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config)
+
+    result = manager.write_esp_file(
+        path="/EFI/BOOT/BOOTX64.EFI", content=_BINARY_PAYLOAD,
+    )
+    testbase.assert_equal(result.status, UefiEspActionStatus.SUCCESS)
+
+    write_calls = [c for c in runner.calls if c["args"] == _SH_DECODE_ARGV]
+    testbase.assert_equal(len(write_calls), 1)
+    testbase.assert_equal(write_calls[0]["elevated"], True)
+
+    # The payload must survive a strict text channel and decode back to
+    # the original bytes.
+    sent = write_calls[0]["stdin"]
+    testbase.assert_equal(isinstance(sent, str), True)
+    testbase.assert_equal(base64.b64decode(sent.encode("ascii")), _BINARY_PAYLOAD)
+
+    probe_calls = [c for c in runner.calls if c["args"] == _SH_ENCODE_ARGV]
+    testbase.assert_equal(len(probe_calls), 1)
+    testbase.assert_equal(probe_calls[0]["elevated"], False)
+
+    text_channel_calls = [
+        c for c in runner.calls if c["args"][0] in ("tee", "cat")
+    ]
+    testbase.assert_equal(text_channel_calls, [])
+    return
+
+
+def test_write_esp_file_linux_skips_identical_non_utf8_content():
+    """
+        MYT-194: the idempotency probe for binary content reads the
+        existing file as base64, so an identical EFI image is ``SKIPPED``.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("findmnt", "/boot/efi", "--json")] = _ok(
+        stdout=_FINDMNT_JSON_MOUNTED,
+    )
+    runner.results[("lsblk", "-f", "--json")] = _ok(stdout=_LSBLK_JSON)
+    runner.results[tuple(_SH_ENCODE_ARGV)] = _ok(
+        stdout=base64.encodebytes(_BINARY_PAYLOAD).decode("ascii"),
+    )
+    config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config)
+
+    result = manager.write_esp_file(
+        path="/EFI/BOOT/BOOTX64.EFI", content=_BINARY_PAYLOAD,
+    )
+    testbase.assert_equal(result.status, UefiEspActionStatus.SKIPPED)
+    write_calls = [c for c in runner.calls if c["args"] == _SH_DECODE_ARGV]
+    testbase.assert_equal(write_calls, [])
+    return
+
+
+def test_write_esp_file_windows_sends_non_utf8_content_as_base64():
+    """
+        MYT-194: on Windows non-UTF-8 content is sent as base64 and
+        written with ``WriteAllBytes``; ``Set-Content`` is not used.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    partition_command = (
+        "Get-Partition | Where-Object { $_.Type -eq 'System' } | ConvertTo-Json"
+    )
+    runner.results[
+        ("powershell", "-NoProfile", "-Command", partition_command)
+    ] = _ok(stdout=_GET_PARTITION_JSON)
+    runner.results[
+        ("powershell", "-NoProfile", "-Command", "Get-Volume | ConvertTo-Json")
+    ] = _ok(stdout=_GET_VOLUME_JSON)
+    config = UefiEspManagerConfig(override_host_os="Windows", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config)
+
+    result = manager.write_esp_file(
+        path="/EFI/BOOT/BOOTX64.EFI", content=_BINARY_PAYLOAD,
+    )
+    testbase.assert_equal(result.status, UefiEspActionStatus.SUCCESS)
+
+    write_calls = [
+        c for c in runner.calls if "WriteAllBytes" in (c["args"][-1] or "")
+    ]
+    testbase.assert_equal(len(write_calls), 1)
+    script = write_calls[0]["args"][-1]
+    testbase.assert_equal("'S:\\EFI\\BOOT\\BOOTX64.EFI'" in script, True)
+    testbase.assert_equal("FromBase64String($payload)" in script, True)
+    testbase.assert_equal(
+        base64.b64decode(write_calls[0]["stdin"].encode("ascii")),
+        _BINARY_PAYLOAD,
+    )
+
+    set_content_calls = [
+        c for c in runner.calls if "Set-Content" in (c["args"][-1] or "")
+    ]
+    testbase.assert_equal(set_content_calls, [])
+    return
+
+
+def test_write_esp_file_dry_run_records_base64_command_for_non_utf8_content():
+    """
+        MYT-194: the dry-run command for binary content is the base64
+        channel, i.e. the command that would really be dispatched.
+    """
+    runner = _MockCommandRunner()
+    config = UefiEspManagerConfig(override_host_os="Linux", dry_run=True)
+    manager = UefiEspManager(runner=runner, config=config)
+
+    result = manager.write_esp_file(
+        path="/EFI/BOOT/BOOTX64.EFI", content=_BINARY_PAYLOAD,
+    )
+    testbase.assert_equal(result.status, UefiEspActionStatus.DRY_RUN)
+    testbase.assert_equal(result.command, _SH_DECODE_ARGV)
+    testbase.assert_equal(runner.calls, [])
     return

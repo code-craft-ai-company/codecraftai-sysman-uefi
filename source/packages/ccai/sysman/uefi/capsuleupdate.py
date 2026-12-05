@@ -67,6 +67,11 @@ _DEFAULT_SYSTEM_PROFILER = "system_profiler"
 _DEFAULT_POWERSHELL = "powershell"
 
 _DOWNGRADE_BLOCKED_TOKEN = "firmware_downgrade_blocked"
+_DEVICE_ID_UNRESOLVED_TOKEN = "fwupd_device_id_unresolved"
+
+# fwupdmgr(1) EXIT STATUS: "2" = the command had no actions but was
+# successfully executed (MYT-640).
+_FWUPDMGR_EXIT_NOTHING_TO_DO = 2
 _PSWINDOWSUPDATE_MISSING_TOKEN = "windows_pswindowsupdate_required"
 
 
@@ -525,6 +530,12 @@ class UefiCapsuleUpdateManager(BaseFeatureManager):
     ) -> list[UefiCapsuleUpdateInfo]:
         command = [self._typed_config.fwupdmgr_path, "get-updates", "--json"]
         run_result = self._runner.run(list(command), elevated=False)
+        if run_result.exit_code == _FWUPDMGR_EXIT_NOTHING_TO_DO:
+            # MYT-640: fwupdmgr(1) EXIT STATUS: 'A return code of "2" is
+            # used for commands that have no actions but were successfully
+            # executed' -- an up-to-date host has no pending updates.
+            rtnval: list[UefiCapsuleUpdateInfo] = []
+            return rtnval
         if run_result.exit_code != 0:
             raise UefiCapsuleUpdateQueryError(
                 command=command,
@@ -602,16 +613,32 @@ class UefiCapsuleUpdateManager(BaseFeatureManager):
         update_id: str,
         target_info: Optional[UefiCapsuleUpdateInfo],
     ) -> UefiCapsuleUpdateActionResult:
-        command = [
-            self._typed_config.fwupdmgr_path,
-            "update",
-            "--no-reboot-check",
-            update_id,
-        ]
+        # MYT-641: 'fwupdmgr update [DEVICE-ID|GUID]' (fwupdmgr --help)
+        # takes the device to update, not the release / AppStream id the
+        # pending list reports as update_id.  '-y' (--assume-yes) answers
+        # fwupdmgr's confirmation prompt, which a runner cannot.
         device_id: Optional[str] = None
         if target_info is not None:
             device_id = target_info.device_id
 
+        if device_id is None or len(device_id) == 0:
+            # The pending list could not be read (or carried no device),
+            # so the device to update is unknown.  Passing update_id in
+            # its place would name the wrong thing; fail closed.
+            failed = self._wrap_result(
+                status=self.status_class.FAILED,
+                detail="device id of update {} could not be resolved from 'fwupdmgr get-updates'".format(
+                    update_id,
+                ),
+                command=None,
+                stderr=_DEVICE_ID_UNRESOLVED_TOKEN,
+                update_id=update_id,
+                device_id=None,
+                host_os=self._host_os,
+            )
+            return failed
+
+        command = self._build_linux_apply_update_command(device_id=device_id)
         rtnval = self._dispatch(
             command=command,
             detail=update_id,
@@ -620,6 +647,23 @@ class UefiCapsuleUpdateManager(BaseFeatureManager):
             device_id=device_id,
             host_os=self._host_os,
         )
+        return rtnval
+
+    def _build_linux_apply_update_command(self, *, device_id: str) -> list[str]:
+        """
+            Build the ``fwupdmgr update`` argv for one device (MYT-641).
+
+            :param device_id: The fwupd device id (or GUID) to update.
+
+            :returns: The argv list.
+        """
+        rtnval = [
+            self._typed_config.fwupdmgr_path,
+            "update",
+            "--no-reboot-check",
+            "-y",
+            device_id,
+        ]
         return rtnval
 
     # ------------------------------------------------------------------
@@ -998,12 +1042,11 @@ class UefiCapsuleUpdateManager(BaseFeatureManager):
         update_id: str,
     ) -> Optional[list[str]]:
         if self._host_os == HOST_OS_LINUX:
-            rtnval = [
-                self._typed_config.fwupdmgr_path,
-                "update",
-                "--no-reboot-check",
-                update_id,
-            ]
+            # Dry-run does not read the pending list, so the device id the
+            # real run resolves from update_id is shown as a placeholder.
+            rtnval = self._build_linux_apply_update_command(
+                device_id="<device-id-of:{}>".format(update_id),
+            )
         elif self._host_os == HOST_OS_WINDOWS:
             rtnval = [
                 self._typed_config.powershell_path,

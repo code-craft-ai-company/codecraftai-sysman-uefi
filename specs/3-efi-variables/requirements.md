@@ -7,7 +7,9 @@ to read, write, delete, and enumerate raw EFI NVRAM variables on the host the ma
 running on.  This spec implements the efi-variables contract defined at
 `codecraftai-sysman-common/specs/contracts/efi-variables/contract.md` for UEFI firmware
 management, dispatching to host-OS tooling (`efivar` and the `/sys/firmware/efi/efivars`
-filesystem on Linux, `nvram` on macOS, the PowerShell `Uefi` module on Windows).
+filesystem on Linux, `nvram` on macOS, and on Windows the documented Kernel32
+`GetFirmwareEnvironmentVariableExW` / `SetFirmwareEnvironmentVariableExW` functions through a
+P/Invoke wrapper compiled with PowerShell `Add-Type` (D38 / MYT-642)).
 
 At construction time the `UefiVariableManager` detects the running host OS via
 `platform.system()` and dispatches each verb to a host-OS-specific command builder.
@@ -43,9 +45,12 @@ the coordinator's desired state.
    SHALL invoke `nvram <namespace>:<name>` via the command runner without elevation
    and parse the returned value.
 3. WHEN the coordinator calls `get_variable(name, namespace)` on a Windows host THE
-   SYSTEM SHALL invoke `powershell -NoProfile -Command "[UEFI]::GetVariable('<namespace>',
-   '<name>')"` via the command runner without elevation and parse the returned byte
-   array.
+   SYSTEM SHALL invoke `powershell -NoProfile -NonInteractive -EncodedCommand <script>`
+   via the command runner without elevation, where the script compiles the firmware-variable
+   wrapper with `Add-Type`, enables `SeSystemEnvironmentPrivilege` and calls
+   `GetFirmwareEnvironmentVariableExW(<name>, "{<namespace>}", ...)`, printing the attributes
+   and the base64 value as JSON (D38 / MYT-642).  The process must run elevated for the
+   privilege to be available.
 4. WHEN the variable exists THE SYSTEM SHALL return a `UefiVariable` record with
    `namespace`, `name`, `value`, `attributes`, and `size_bytes` populated.
 5. WHEN the variable does not exist THE SYSTEM SHALL raise
@@ -65,22 +70,24 @@ desired setting on next boot.
 #### Acceptance Criteria
 
 1. WHEN the coordinator calls `set_variable(name, value, namespace, attributes)` on a
-   Linux host THE SYSTEM SHALL invoke `efivar -n <namespace>-<name> -w -f <binary>` via
-   the command runner with `elevated=True` when configured, where `<binary>` is a
-   temporary file containing the raw value bytes.
+   Linux host THE SYSTEM SHALL invoke `efivar -n <namespace>-<name> -w -A <attributes> -f
+   <binary>` via the command runner with `elevated=True` when configured, where `<binary>`
+   is a private temporary file (umask 077, `mktemp`) on the host into which `sh` decodes the
+   value sent base64 on stdin, removed afterwards whatever the outcome (D38 / MYT-193).
 2. WHEN the coordinator calls `set_variable(name, value, namespace, attributes)` on a
    macOS host THE SYSTEM SHALL invoke `nvram <namespace>:<name>=<encoded_value>` via the
    command runner with `elevated=True` when configured.
 3. WHEN the coordinator calls `set_variable(name, value, namespace, attributes)` on a
-   Windows host THE SYSTEM SHALL invoke `powershell -NoProfile -Command
-   "[UEFI]::SetVariable('<namespace>', '<name>', [byte[]]@(...), <attributes>)"` via
-   the command runner with `elevated=True` when configured.
+   Windows host THE SYSTEM SHALL invoke the firmware-variable wrapper (`-EncodedCommand`)
+   calling `SetFirmwareEnvironmentVariableExW(<name>, "{<namespace>}", <value>, <size>,
+   <attributes>)` via the command runner with `elevated=True` when configured (D38 / MYT-642).
 4. WHEN the current value and attributes equal the requested value and attributes THE
    SYSTEM SHALL skip execution and return `UefiVariableActionResult` with status
    `SKIPPED`.
 5. WHEN the variable already exists with the efivars-immutable flag on Linux THE SYSTEM
    SHALL invoke `chattr -i <efivars_path>` before the write, performing the write, and
-   then re-set the immutable flag only on `SUCCESS`.
+   then re-set the immutable flag (also after a failed write when the flag was cleared).
+   A new variable has no efivarfs file, so no `chattr` runs for it (D38 / MYT-193).
 6. WHEN the caller does not pass an explicit `attributes` bitmap and the variable
    already exists THE SYSTEM SHALL preserve the current variable's attributes.
 7. WHEN the command succeeds THE SYSTEM SHALL return `UefiVariableActionResult` with
@@ -103,15 +110,18 @@ so that a previously written firmware setting is no longer present.
 #### Acceptance Criteria
 
 1. WHEN the coordinator calls `delete_variable(name, namespace)` on a Linux host THE
-   SYSTEM SHALL invoke `efivar -n <namespace>-<name> -D` via the command runner with
-   `elevated=True` when configured, after first clearing the efivars-immutable flag via
-   `chattr -i <efivars_path>`.
+   SYSTEM SHALL remove the variable's efivarfs file with `rm <efivars_path>` via the
+   command runner with `elevated=True` when configured, after first clearing the
+   efivars-immutable flag via `chattr -i <efivars_path>` (efivar has no delete option; `-D`
+   is `--dmpstore`; D38 / MYT-193).
 2. WHEN the coordinator calls `delete_variable(name, namespace)` on a macOS host THE
    SYSTEM SHALL invoke `nvram -d <namespace>:<name>` via the command runner with
    `elevated=True` when configured.
 3. WHEN the coordinator calls `delete_variable(name, namespace)` on a Windows host THE
-   SYSTEM SHALL invoke `powershell -NoProfile -Command "[UEFI]::DeleteVariable('<namespace>',
-   '<name>')"` via the command runner with `elevated=True` when configured.
+   SYSTEM SHALL invoke the firmware-variable wrapper calling
+   `SetFirmwareEnvironmentVariableExW(<name>, "{<namespace>}", NULL, 0, 0)` (a size of zero
+   deletes the variable, per the Microsoft documentation) via the command runner with
+   `elevated=True` when configured (D38 / MYT-642).
 4. WHEN the variable does not exist THE SYSTEM SHALL skip execution and return
    `UefiVariableActionResult` with status `SKIPPED`.
 5. WHEN the command succeeds THE SYSTEM SHALL return `UefiVariableActionResult` with
@@ -142,9 +152,10 @@ without knowing their names in advance.
    `nvram -p` via the command runner without elevation and parse every line as a
    `<namespace>:<name>=<value>` tuple.
 4. WHEN the coordinator calls `list_variables` on a Windows host THE SYSTEM SHALL
-   invoke `powershell -NoProfile -Command "[UEFI]::EnumerateVariables()"` via the
-   command runner without elevation and parse the emitted array into `UefiVariable`
-   records.
+   raise `UefiVariableQueryError` stating that enumeration is not supported on Windows,
+   without running a command: Windows documents no API that enumerates firmware variables
+   (`GetFirmwareEnvironmentVariableEx` reads one variable by name and namespace; D38 /
+   MYT-642).
 5. WHEN the command fails THE SYSTEM SHALL raise `UefiVariableQueryError` carrying the
    exit code and captured stderr.
 

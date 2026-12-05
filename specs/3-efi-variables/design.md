@@ -45,7 +45,7 @@ on the runner.
        ┌─────────────────┼─────────────────┐
        ▼                 ▼                 ▼
   LinuxBuilder      DarwinBuilder     WindowsBuilder
-  (efivar, chattr)  (nvram)           (powershell [UEFI] module)
+  (efivar, chattr)  (nvram)           (Add-Type P/Invoke wrapper)
        │                 │                 │
        └─────────────────┼─────────────────┘
                          ▼
@@ -66,23 +66,34 @@ on the runner.
          ┌───────────┼───────────┐
          ▼           ▼           ▼
        Linux       Darwin      Windows
-    (efivar,     (nvram)      (powershell
-     chattr)                    [UEFI] module)
+    (efivar,     (nvram)      (Add-Type
+     chattr)                   P/Invoke wrapper)
          │           │           │
          └───────────┼───────────┘
                      ▼
              ICommandRunner.run()
 ```
 
-- **Linux** — `efivar -p / -w / -D / -l` is the primary surface.  Writes and deletes
-  pass through `chattr -i` first to clear the immutable flag on the efivars filesystem,
-  then re-set it after a successful write.
+- **Linux** — `efivar -p / -w / -l` is the primary surface (D38 / MYT-193): writes are
+  `efivar -n <guid>-<name> -w -A <attributes> -f <file>` from a private staged file
+  (`efivar -w` reads the file named by `-f`, never stdin; `-a` is `--append`), and deletes
+  remove the efivarfs file (`efivar` has no delete; `-D` is `--dmpstore`).  An existing
+  variable's immutable flag is cleared with `chattr -i` first and set again afterwards; a
+  new variable has no file to `chattr`.
 - **Darwin (macOS)** — `nvram` is the single-tool surface.  macOS uses friendly
   namespace aliases (`Apple`, `Common`) plus full GUIDs; reads and writes use
   `<namespace>:<name>` syntax.
-- **Windows** — The PowerShell `Uefi` community module (or the raw
-  `[UEFI]::GetVariable(...)` managed interop) is the surface.  Writes require
-  Administrator elevation.
+- **Windows** — (D38 / MYT-642) A P/Invoke wrapper, compiled with PowerShell `Add-Type`
+  and sent with `-EncodedCommand`, declares the documented Kernel32 functions
+  `DWORD GetFirmwareEnvironmentVariableExW(LPCWSTR lpName, LPCWSTR lpGuid, PVOID pBuffer,
+  DWORD nSize, PDWORD pdwAttribubutes)` and `BOOL SetFirmwareEnvironmentVariableExW(LPCWSTR
+  lpName, LPCWSTR lpGuid, PVOID pValue, DWORD nSize, DWORD dwAttributes)`
+  (<https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfirmwareenvironmentvariableexw>,
+  <https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setfirmwareenvironmentvariableexw>),
+  with `lpGuid` as `{<guid>}`.  Both need `SeSystemEnvironmentPrivilege`, which the wrapper
+  enables (it must be held: run elevated).  A size of zero deletes a variable.  No
+  documented API enumerates firmware variables, so `list_variables` is not supported on
+  Windows.  The wrapper has not been run on Windows by the package's tests.
 
 On unsupported host OSes, all verbs raise `UefiVariableQueryError` (reads) or return
 `FAILED` (writes).  The `UefiVariableManagerConfig.override_host_os` field forces a
@@ -208,8 +219,8 @@ is not the owning host.
 | Verb | Command |
 |---|---|
 | `get_variable` | `efivar -n <namespace>-<name> -p` |
-| `set_variable` | `chattr -i /sys/firmware/efi/efivars/<name>-<namespace>` then `efivar -n <namespace>-<name> -w -f <binary>` then `chattr +i /sys/firmware/efi/efivars/<name>-<namespace>` |
-| `delete_variable` | `chattr -i /sys/firmware/efi/efivars/<name>-<namespace>` then `efivar -n <namespace>-<name> -D` |
+| `set_variable` | (existing variable) `chattr -i /sys/firmware/efi/efivars/<name>-<namespace>` then `sh -c <stage> sh efivar <namespace>-<name> <attributes> base64` (base64 value on stdin; runs `efivar -n <namespace>-<name> -w -A <attributes> -f <staged file>`) then `chattr +i /sys/firmware/efi/efivars/<name>-<namespace>` |
+| `delete_variable` | `chattr -i /sys/firmware/efi/efivars/<name>-<namespace>` then `rm /sys/firmware/efi/efivars/<name>-<namespace>` |
 | `list_variables` | `efivar -l` |
 
 ### Darwin (`nvram`)
@@ -221,14 +232,17 @@ is not the owning host.
 | `delete_variable` | `nvram -d <namespace>:<name>` |
 | `list_variables` | `nvram -p` |
 
-### Windows (PowerShell `Uefi` module)
+### Windows (Add-Type P/Invoke wrapper, D38 / MYT-642)
 
-| Verb | Command |
+Every command is `powershell -NoProfile -NonInteractive -EncodedCommand <base64 UTF-16LE
+script>`; the script compiles the wrapper with `Add-Type` and runs one call:
+
+| Verb | Wrapper call |
 |---|---|
-| `get_variable` | `powershell -NoProfile -Command "[UEFI]::GetVariable('<namespace>', '<name>')"` |
-| `set_variable` | `powershell -NoProfile -Command "[UEFI]::SetVariable('<namespace>', '<name>', [byte[]]@(...), <attributes>)"` |
-| `delete_variable` | `powershell -NoProfile -Command "[UEFI]::DeleteVariable('<namespace>', '<name>')"` |
-| `list_variables` | `powershell -NoProfile -Command "[UEFI]::EnumerateVariables()"` |
+| `get_variable` | `[CcaiUefiFirmware]::GetVariable('<name>', '{<namespace>}')`, printed as `{"Attributes": n, "Value": "<base64>"}` |
+| `set_variable` | `[CcaiUefiFirmware]::SetVariable('<name>', '{<namespace>}', [Convert]::FromBase64String('<value>'), [uint32]<attributes>)` |
+| `delete_variable` | `[CcaiUefiFirmware]::DeleteVariable('<name>', '{<namespace>}')` (size-zero `SetFirmwareEnvironmentVariableExW`) |
+| `list_variables` | not supported: raises `UefiVariableQueryError` without running a command |
 
 All write commands pass `elevated=True` when the config enables it.  Read commands never
 pass `elevated=True`.
@@ -275,10 +289,11 @@ The parser splits each line on the first whitespace, then splits the left-hand s
 the first `:` into `(namespace, name)`.  Values are decoded according to `nvram`'s
 escape rules (`%XX` hex escapes).
 
-### Windows `[UEFI]::EnumerateVariables() | ConvertTo-Json`
+### Windows wrapper `get` output
 
-Array of objects with `Namespace`, `Name`, `Value` (base64 or hex byte array), and
-`Attributes` fields.  The parser walks the JSON and constructs `UefiVariable` records.
+One compressed JSON object `{"Attributes": <uint32>, "Value": "<base64>"}`; anything else
+raises `UefiVariableQueryError`.  A "firmware variable not found" error (Win32 error 203,
+`ERROR_ENVVAR_NOT_FOUND`) raises `UefiVariableNotFoundError`.
 
 ---
 
@@ -335,7 +350,7 @@ All write failures are surfaced as `UefiVariableActionResult` with `status=FAILE
 **Validates: Requirements 1.2**
 
 ### Property 3: Get Variable — Windows Command
-*For any* `get_variable(name, namespace)` on Windows, the system invokes `powershell ... [UEFI]::GetVariable`.
+*For any* `get_variable(name, namespace)` on Windows, the system invokes the Add-Type wrapper's `GetVariable` (`GetFirmwareEnvironmentVariableExW`) through `powershell ... -EncodedCommand` (D38 / MYT-642).
 **Validates: Requirements 1.3**
 
 ### Property 4: Get Variable Missing
@@ -347,7 +362,7 @@ All write failures are surfaced as `UefiVariableActionResult` with `status=FAILE
 **Validates: Requirements 1.6**
 
 ### Property 6: Set Variable — Linux Command
-*For any* `set_variable(name, value, namespace)` on Linux, the system constructs `efivar -n <namespace>-<name> -w -f <binary>` preceded by `chattr -i ...` when an existing variable has the immutable flag.
+*For any* `set_variable(name, value, namespace)` on Linux, the system constructs `efivar -n <namespace>-<name> -w -A <attributes> -f <staged file>` (inside `sh -c`, value base64 on stdin) preceded by `chattr -i ...` only when the variable exists (D38 / MYT-193).
 **Validates: Requirements 2.1, 2.5**
 
 ### Property 7: Set Variable — Darwin Command
@@ -355,7 +370,7 @@ All write failures are surfaced as `UefiVariableActionResult` with `status=FAILE
 **Validates: Requirements 2.2**
 
 ### Property 8: Set Variable — Windows Command
-*For any* `set_variable` on Windows, the system constructs the `[UEFI]::SetVariable(...)` PowerShell command.
+*For any* `set_variable` on Windows, the system constructs the wrapper's `SetVariable` (`SetFirmwareEnvironmentVariableExW`) command (D38 / MYT-642).
 **Validates: Requirements 2.3**
 
 ### Property 9: Set Variable Idempotency
@@ -375,7 +390,7 @@ All write failures are surfaced as `UefiVariableActionResult` with `status=FAILE
 **Validates: Requirements 7.3**
 
 ### Property 13: Delete Variable — Linux Command
-*For any* `delete_variable` on Linux, the system constructs `efivar -n <namespace>-<name> -D` preceded by `chattr -i ...`.
+*For any* `delete_variable` on Linux, the system constructs `rm <efivars_path>` preceded by `chattr -i ...` (D38 / MYT-193).
 **Validates: Requirements 3.1**
 
 ### Property 14: Delete Variable — Darwin Command
@@ -383,7 +398,7 @@ All write failures are surfaced as `UefiVariableActionResult` with `status=FAILE
 **Validates: Requirements 3.2**
 
 ### Property 15: Delete Variable — Windows Command
-*For any* `delete_variable` on Windows, the system constructs the `[UEFI]::DeleteVariable(...)` PowerShell command.
+*For any* `delete_variable` on Windows, the system constructs the wrapper's `DeleteVariable` (size-zero `SetFirmwareEnvironmentVariableExW`) command (D38 / MYT-642).
 **Validates: Requirements 3.3**
 
 ### Property 16: Delete Variable Idempotency
@@ -399,7 +414,7 @@ All write failures are surfaced as `UefiVariableActionResult` with `status=FAILE
 **Validates: Requirements 4.2**
 
 ### Property 19: List Variables — Darwin / Windows Commands
-*For any* `list_variables` call on Darwin (`nvram -p`) or Windows (`[UEFI]::EnumerateVariables()`), the system constructs the corresponding command.
+*For any* `list_variables` call on Darwin (`nvram -p`), the system constructs the corresponding command; on Windows it raises `UefiVariableQueryError` (no documented enumeration API; D38 / MYT-642).
 **Validates: Requirements 4.3, 4.4**
 
 ### Property 20: Namespace Alias Normalisation
@@ -523,8 +538,7 @@ print(f"Delete: {result.status}")
 - All tests use a `MockCommandRunner` keyed on command args prefix.
 - `override_host_os` is set in every test.
 - `efivar -n ... -p`, `efivar -l`, `nvram` single-variable and `-p` listing, and
-  `[UEFI]::GetVariable / SetVariable / DeleteVariable / EnumerateVariables` mock
-  responses drive all tests.
+  Windows wrapper (`-EncodedCommand`, decoded by the tests) mock responses drive all tests.
 - A dedicated test proves namespace alias normalisation for `EFI_GLOBAL_VARIABLE`.
 - A dedicated test proves rejection of the `Apple` alias on Linux and Windows.
 - A dedicated test proves the immutable-flag dance on Linux (chattr -i before write,

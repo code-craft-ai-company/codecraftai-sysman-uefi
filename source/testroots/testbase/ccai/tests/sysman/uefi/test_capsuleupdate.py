@@ -372,8 +372,10 @@ def test_list_available_updates_failed_command_raises_query_error():
         A failed enumeration raises ``UefiCapsuleUpdateQueryError``.
     """
     runner = _MockCommandRunner()
+    # D38 / MYT-640: the failure fixture uses exit status 1 (generic
+    # failure); exit status 2 means "nothing to do" in fwupdmgr(1).
     runner.results[("fwupdmgr", "get-updates", "--json")] = _fail(
-        stderr="fwupd: not running", exit_code=2,
+        stderr="fwupd: not running", exit_code=1,
     )
     config = UefiCapsuleUpdateManagerConfig(override_host_os="Linux")
     manager = UefiCapsuleUpdateManager(runner=runner, config=config)
@@ -383,9 +385,26 @@ def test_list_available_updates_failed_command_raises_query_error():
         manager.list_available_updates()
     except UefiCapsuleUpdateQueryError as exc:
         raised = True
-        testbase.assert_equal(exc.exit_code, 2)
+        testbase.assert_equal(exc.exit_code, 1)
         testbase.assert_equal("fwupd: not running" in exc.stderr, True)
     testbase.assert_equal(raised, True)
+    return
+
+
+def test_list_available_updates_exit_status_2_means_no_updates():
+    """
+        D38 / MYT-640: fwupdmgr(1) documents exit status 2 as "no actions
+        but successfully executed"; ``list_available_updates`` returns an
+        empty list instead of raising.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("fwupdmgr", "get-updates", "--json")] = RunResult(
+        exit_code=2, stdout="", stderr="No updatable devices",
+    )
+    config = UefiCapsuleUpdateManagerConfig(override_host_os="Linux")
+    manager = UefiCapsuleUpdateManager(runner=runner, config=config)
+
+    testbase.assert_equal(manager.list_available_updates(), [])
     return
 
 
@@ -461,8 +480,10 @@ def test_list_devices_windows_invokes_wmi_pipeline():
 
 def test_apply_update_linux_constructs_fwupdmgr_update():
     """
-        Linux ``apply_update`` constructs ``fwupdmgr update
-        --no-reboot-check <id>`` and passes ``elevated=True``.
+        D38 / MYT-641: Linux ``apply_update`` constructs ``fwupdmgr update
+        --no-reboot-check -y <device_id>`` for the device of the pending
+        update (``fwupdmgr update [DEVICE-ID|GUID]``), not the release id,
+        and passes ``elevated=True``.
     """
     runner = _MockCommandRunner(default_result=_ok())
     runner.results[("fwupdmgr", "get-updates", "--json")] = _ok(
@@ -484,9 +505,33 @@ def test_apply_update_linux_constructs_fwupdmgr_update():
     testbase.assert_equal(len(write_calls), 1)
     testbase.assert_equal(
         write_calls[0]["args"],
-        ["fwupdmgr", "update", "--no-reboot-check", "release-aaa-2.0.0"],
+        ["fwupdmgr", "update", "--no-reboot-check", "-y", "dev-aaa"],
     )
     testbase.assert_equal(write_calls[0]["elevated"], True)
+    testbase.assert_equal(result.device_id, "dev-aaa")
+    return
+
+
+def test_apply_update_linux_fails_closed_when_device_cannot_be_resolved():
+    """
+        D38 / MYT-641: when the pending list cannot be read the device id
+        is unknown; ``apply_update`` returns ``FAILED`` and does not run
+        ``fwupdmgr update`` with the release id in its place.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("fwupdmgr", "get-updates", "--json")] = _fail(
+        stderr="fwupd: not running", exit_code=1,
+    )
+    config = UefiCapsuleUpdateManagerConfig(
+        override_host_os="Linux", elevated=True,
+    )
+    manager = UefiCapsuleUpdateManager(runner=runner, config=config)
+
+    result = manager.apply_update(update_id="release-aaa-2.0.0")
+    testbase.assert_equal(result.status, UefiCapsuleUpdateActionStatus.FAILED)
+    testbase.assert_equal(result.stderr, "fwupd_device_id_unresolved")
+    update_calls = [c for c in runner.calls if c["args"][:2] == ["fwupdmgr", "update"]]
+    testbase.assert_equal(update_calls, [])
     return
 
 

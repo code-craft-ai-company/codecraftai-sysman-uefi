@@ -50,6 +50,8 @@ available for this host, so that I can reason about which updates should be appl
    command runner without elevation and parse the JSON array.
 5. WHEN the command fails THE SYSTEM SHALL raise `UefiCapsuleUpdateQueryError` carrying
    the exit code and captured stderr.
+6. WHEN `fwupdmgr get-updates --json` exits with status 2 ("no actions but successfully
+   executed", fwupdmgr(1) EXIT STATUS) THE SYSTEM SHALL return an empty list (D38, MYT-640).
 
 ---
 
@@ -61,8 +63,10 @@ by its backend-assigned identifier, so that the host takes the update at next bo
 #### Acceptance Criteria
 
 1. WHEN the coordinator calls `apply_update(update_id)` on a Linux host THE SYSTEM SHALL
-   invoke `fwupdmgr update --no-reboot-check <update_id>` via the command runner with
-   `elevated=True` when configured.
+   invoke `fwupdmgr update --no-reboot-check -y <device_id>` via the command runner with
+   `elevated=True` when configured, where `<device_id>` is the device of the pending update
+   `update_id` (`fwupdmgr update [DEVICE-ID|GUID]`; D38, MYT-641).  WHEN that device cannot be
+   resolved from the pending list THE SYSTEM SHALL return `FAILED` without executing a command.
 2. WHEN the coordinator calls `apply_update(update_id)` on a macOS host THE SYSTEM SHALL
    NOT execute any command and SHALL return `UefiCapsuleUpdateActionResult` with status
    `FAILED` and a `detail` reading `"macOS firmware updates are delivered through

@@ -37,11 +37,14 @@ items (`[ ]`) identify remaining work.
 ## UefiSecureBootManager — Write verbs
 
 - [x] 9. Implement `enroll_mok_key(certificate_path)` — Linux
-  `mokutil --import`; macOS and Windows return FAILED with stable
+  `mokutil --import <path> --hash-file <file>`, MOK password from a
+  credential (D38 / MYT-643); macOS and Windows return FAILED with stable
   token-prefixed detail
 
 - [x] 10. Implement `reset_mok(key_fingerprint)` — Linux
-  `mokutil --delete`; macOS and Windows return FAILED
+  `mokutil --export`, the DER matching the SHA-1 fingerprint, then
+  `mokutil --delete <der> --hash-file <file>` (D38 / MYT-643); macOS and
+  Windows return FAILED
 
 - [x] 11. Implement `set_secure_boot_mode(mode)` — always FAILED
   (or DRY_RUN) across all host OSes with `firmware_setup_ui_only`

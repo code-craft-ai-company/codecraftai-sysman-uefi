@@ -17,7 +17,11 @@ from ccai import testbase
 
 from ccai.interfaces.icommandrunner import RunResult
 
+from ccai.credentials.basiccredential import BasicCredential
+
 from ccai.sysman.uefi.secureboot import (
+    _SH_MOK_DELETE_BY_FINGERPRINT,
+    _SH_MOK_IMPORT,
     UefiSecureBootActionStatus,
     UefiSecureBootManager,
     UefiSecureBootManagerConfig,
@@ -94,6 +98,38 @@ _MOKUTIL_LIST_ENROLLED_OUTPUT = (
     "SHA1 Fingerprint: 11:22:33:44:55:66:77:88:99:00\n"
     "        Subject: CN=Other Signer\n"
 )
+
+
+# D38 / MYT-643: real 20-byte SHA-1 fingerprints, as mokutil prints them.
+_MOK_KEY_1_SHA1 = "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd"
+_MOK_KEY_1_SHA1_HEX = "aabbccddeeff00112233445566778899aabbccdd"
+_MOKUTIL_LIST_ENROLLED_SHA1_OUTPUT = (
+    "[key 1]\n"
+    "SHA1 Fingerprint: " + _MOK_KEY_1_SHA1 + "\n"
+    "        Data:\n"
+    "            Subject: CN=My Module Signer\n"
+    "[key 2]\n"
+    "SHA1 Fingerprint: 11:22:33:44:55:66:77:88:99:00:11:22:33:44:55:66:77:88:99:00\n"
+    "        Subject: CN=Other Signer\n"
+)
+_MOK_PASSWORD = "Mok-Pass w0rd"
+
+
+def _mok_credential(password: str = _MOK_PASSWORD) -> BasicCredential:
+    rtnval = BasicCredential(
+        identifier="mok", categories=["basic"], username="mok", password=password,
+    )
+    return rtnval
+
+
+def _enroll_argv(path: str) -> list:
+    rtnval = ["sh", "-c", _SH_MOK_IMPORT, "sh", "mokutil", path]
+    return rtnval
+
+
+def _reset_argv(fingerprint_hex: str) -> list:
+    rtnval = ["sh", "-c", _SH_MOK_DELETE_BY_FINGERPRINT, "sh", "mokutil", fingerprint_hex, "sha1sum"]
+    return rtnval
 
 
 _BPUTIL_FULL_SECURITY_OUTPUT = (
@@ -390,7 +426,10 @@ def test_list_enrolled_keys_mok_empty_on_windows():
 
 def test_enroll_mok_key_linux_constructs_mokutil_import():
     """
-        Linux ``enroll_mok_key`` constructs ``mokutil --import <path>``.
+        D38 / MYT-643: Linux ``enroll_mok_key`` runs ``mokutil --import
+        <path> --hash-file <file>``, the hash file made on the host by
+        ``mokutil --generate-hash`` from the credential's password, which
+        goes on stdin twice and never on argv.
     """
     runner = _MockCommandRunner(default_result=_ok())
     runner.results[("mokutil", "--list-enrolled")] = _ok(
@@ -399,15 +438,74 @@ def test_enroll_mok_key_linux_constructs_mokutil_import():
     config = UefiSecureBootManagerConfig(override_host_os="Linux", elevated=True)
     manager = UefiSecureBootManager(runner=runner, config=config)
 
-    result = manager.enroll_mok_key(path="/tmp/new-key.der")
+    result = manager.enroll_mok_key(path="/tmp/new-key.der", credential=_mok_credential())
     testbase.assert_equal(result.status, UefiSecureBootActionStatus.SUCCESS)
     testbase.assert_equal(result.requires_reboot, True)
-    write_calls = [c for c in runner.calls if c["args"][:2] == ["mokutil", "--import"]]
+    write_calls = [c for c in runner.calls if c["args"] == _enroll_argv("/tmp/new-key.der")]
     testbase.assert_equal(len(write_calls), 1)
-    testbase.assert_equal(
-        write_calls[0]["args"], ["mokutil", "--import", "/tmp/new-key.der"],
-    )
     testbase.assert_equal(write_calls[0]["elevated"], True)
+    testbase.assert_equal(write_calls[0]["stdin"], _MOK_PASSWORD + "\n" + _MOK_PASSWORD + "\n")
+    script = write_calls[0]["args"][2]
+    testbase.assert_equal('"$1" --generate-hash' in script, True)
+    testbase.assert_equal('"$1" --import "$2" --hash-file "$work/mok.hash"' in script, True)
+    testbase.assert_equal("umask 077" in script, True)
+    testbase.assert_equal('rm -rf "$work"' in script, True)
+    return
+
+
+def test_mok_password_never_appears_on_argv_or_in_the_result():
+    """
+        D38 / MYT-643: the MOK password is on no argv and in no recorded
+        result field, for enroll and reset alike.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("mokutil", "--list-enrolled")] = _ok(
+        stdout=_MOKUTIL_LIST_ENROLLED_SHA1_OUTPUT,
+    )
+    config = UefiSecureBootManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiSecureBootManager(runner=runner, config=config)
+
+    enroll = manager.enroll_mok_key(path="/tmp/new-key.der", credential=_mok_credential())
+    reset = manager.reset_mok(key_id=_MOK_KEY_1_SHA1, credential=_mok_credential())
+    for call in runner.calls:
+        for token in call["args"]:
+            testbase.assert_equal(_MOK_PASSWORD in token, False)
+    for result in (enroll, reset):
+        testbase.assert_equal(_MOK_PASSWORD in repr(result), False)
+    return
+
+
+def test_enroll_mok_key_linux_without_credential_fails_without_running():
+    """
+        D38 / MYT-643: without a credential mokutil would prompt on a
+        terminal, so Linux ``enroll_mok_key`` returns ``FAILED`` with a
+        stable token and runs nothing.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    config = UefiSecureBootManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiSecureBootManager(runner=runner, config=config)
+
+    result = manager.enroll_mok_key(path="/tmp/new-key.der")
+    testbase.assert_equal(result.status, UefiSecureBootActionStatus.FAILED)
+    testbase.assert_equal(result.stderr, "mok_password_credential_required")
+    write_calls = [c for c in runner.calls if c["args"][:1] == ["sh"]]
+    testbase.assert_equal(write_calls, [])
+    return
+
+
+def test_enroll_mok_key_linux_rejects_password_with_line_break():
+    """
+        D38 / MYT-643: a password with a line break cannot be sent as the
+        two stdin lines mokutil reads, so it is refused without running.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    config = UefiSecureBootManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiSecureBootManager(runner=runner, config=config)
+
+    result = manager.enroll_mok_key(path="/tmp/new-key.der", credential=_mok_credential("a\nb"))
+    testbase.assert_equal(result.status, UefiSecureBootActionStatus.FAILED)
+    testbase.assert_equal(result.stderr, "mok_password_credential_invalid")
+    testbase.assert_equal([c for c in runner.calls if c["args"][:1] == ["sh"]], [])
     return
 
 
@@ -449,7 +547,74 @@ def test_enroll_mok_key_windows_returns_failed_with_oem_detail():
 
 def test_reset_mok_linux_constructs_mokutil_delete():
     """
-        Linux ``reset_mok`` constructs ``mokutil --delete <id>``.
+        D38 / MYT-643: ``mokutil --delete`` takes a DER file, so Linux
+        ``reset_mok`` exports the enrolled keys into a private directory,
+        picks the one whose SHA-1 is the key's fingerprint and runs
+        ``mokutil --delete <file> --hash-file <file>`` with the password
+        from the credential on stdin.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("mokutil", "--list-enrolled")] = _ok(
+        stdout=_MOKUTIL_LIST_ENROLLED_SHA1_OUTPUT,
+    )
+    config = UefiSecureBootManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiSecureBootManager(runner=runner, config=config)
+
+    result = manager.reset_mok(key_id=_MOK_KEY_1_SHA1, credential=_mok_credential())
+    testbase.assert_equal(result.status, UefiSecureBootActionStatus.SUCCESS)
+    write_calls = [c for c in runner.calls if c["args"] == _reset_argv(_MOK_KEY_1_SHA1_HEX)]
+    testbase.assert_equal(len(write_calls), 1)
+    testbase.assert_equal(write_calls[0]["elevated"], True)
+    testbase.assert_equal(write_calls[0]["stdin"], _MOK_PASSWORD + "\n" + _MOK_PASSWORD + "\n")
+    script = write_calls[0]["args"][2]
+    testbase.assert_equal('"$1" --export' in script, True)
+    testbase.assert_equal('"$1" --delete "$match" --hash-file "$work/mok.hash"' in script, True)
+    return
+
+
+def test_reset_mok_linux_by_subject_uses_the_listed_fingerprint():
+    """
+        D38 / MYT-643: a key named by subject is deleted by the SHA-1
+        fingerprint the MOK list shows for it.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("mokutil", "--list-enrolled")] = _ok(
+        stdout=_MOKUTIL_LIST_ENROLLED_SHA1_OUTPUT,
+    )
+    config = UefiSecureBootManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiSecureBootManager(runner=runner, config=config)
+
+    result = manager.reset_mok(key_id="CN=My Module Signer", credential=_mok_credential())
+    testbase.assert_equal(result.status, UefiSecureBootActionStatus.SUCCESS)
+    write_calls = [c for c in runner.calls if c["args"] == _reset_argv(_MOK_KEY_1_SHA1_HEX)]
+    testbase.assert_equal(len(write_calls), 1)
+    return
+
+
+def test_reset_mok_linux_without_credential_fails_without_running():
+    """
+        D38 / MYT-643: a present key without a credential returns
+        ``FAILED`` (``mok_password_credential_required``), nothing run.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("mokutil", "--list-enrolled")] = _ok(
+        stdout=_MOKUTIL_LIST_ENROLLED_SHA1_OUTPUT,
+    )
+    config = UefiSecureBootManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiSecureBootManager(runner=runner, config=config)
+
+    result = manager.reset_mok(key_id=_MOK_KEY_1_SHA1)
+    testbase.assert_equal(result.status, UefiSecureBootActionStatus.FAILED)
+    testbase.assert_equal(result.stderr, "mok_password_credential_required")
+    testbase.assert_equal([c for c in runner.calls if c["args"][:1] == ["sh"]], [])
+    return
+
+
+def test_reset_mok_linux_fails_when_no_sha1_fingerprint_resolves():
+    """
+        D38 / MYT-643: the DER file is found by SHA-1; a listed key whose
+        fingerprint is not a 20-byte SHA-1 cannot be matched, so
+        ``reset_mok`` returns ``FAILED`` and runs nothing.
     """
     runner = _MockCommandRunner(default_result=_ok())
     runner.results[("mokutil", "--list-enrolled")] = _ok(
@@ -458,11 +623,10 @@ def test_reset_mok_linux_constructs_mokutil_delete():
     config = UefiSecureBootManagerConfig(override_host_os="Linux", elevated=True)
     manager = UefiSecureBootManager(runner=runner, config=config)
 
-    result = manager.reset_mok(key_id="aa:bb:cc:dd:ee:ff:00:11:22:33")
-    testbase.assert_equal(result.status, UefiSecureBootActionStatus.SUCCESS)
-    write_calls = [c for c in runner.calls if c["args"][:2] == ["mokutil", "--delete"]]
-    testbase.assert_equal(len(write_calls), 1)
-    testbase.assert_equal(write_calls[0]["elevated"], True)
+    result = manager.reset_mok(key_id="aa:bb:cc:dd:ee:ff:00:11:22:33", credential=_mok_credential())
+    testbase.assert_equal(result.status, UefiSecureBootActionStatus.FAILED)
+    testbase.assert_equal(result.stderr, "mok_sha1_fingerprint_unresolved")
+    testbase.assert_equal([c for c in runner.calls if c["args"][:1] == ["sh"]], [])
     return
 
 
@@ -480,7 +644,7 @@ def test_reset_mok_skipped_when_fingerprint_absent():
 
     result = manager.reset_mok(key_id="ff:ff:ff:ff:ff")
     testbase.assert_equal(result.status, UefiSecureBootActionStatus.SKIPPED)
-    delete_calls = [c for c in runner.calls if c["args"][:2] == ["mokutil", "--delete"]]
+    delete_calls = [c for c in runner.calls if c["args"][:1] == ["sh"]]
     testbase.assert_equal(delete_calls, [])
     return
 
@@ -574,8 +738,8 @@ def test_writes_pass_elevated_true_when_configured():
     config = UefiSecureBootManagerConfig(override_host_os="Linux", elevated=True)
     manager = UefiSecureBootManager(runner=runner, config=config)
 
-    manager.enroll_mok_key(path="/tmp/key.der")
-    write_calls = [c for c in runner.calls if c["args"][:2] == ["mokutil", "--import"]]
+    manager.enroll_mok_key(path="/tmp/key.der", credential=_mok_credential())
+    write_calls = [c for c in runner.calls if c["args"] == _enroll_argv("/tmp/key.der")]
     testbase.assert_equal(write_calls[0]["elevated"], True)
     return
 
@@ -602,13 +766,13 @@ def test_failed_write_populates_exit_code_and_stderr():
     """
     runner = _MockCommandRunner()
     runner.results[("mokutil", "--list-enrolled")] = _ok(stdout="")
-    runner.results[("mokutil", "--import", "/tmp/key.der")] = _fail(
+    runner.results[tuple(_enroll_argv("/tmp/key.der"))] = _fail(
         stderr="permission denied", exit_code=2,
     )
     config = UefiSecureBootManagerConfig(override_host_os="Linux", elevated=True)
     manager = UefiSecureBootManager(runner=runner, config=config)
 
-    result = manager.enroll_mok_key(path="/tmp/key.der")
+    result = manager.enroll_mok_key(path="/tmp/key.der", credential=_mok_credential())
     testbase.assert_equal(result.status, UefiSecureBootActionStatus.FAILED)
     testbase.assert_equal(result.exit_code, 2)
     testbase.assert_equal("permission denied" in (result.stderr or ""), True)

@@ -25,19 +25,33 @@
         every file-I/O verb (``list_esp_contents``, ``read_esp_file``,
         ``write_esp_file``, ``delete_esp_file``) through the same
         :class:`ICommandRunner` used for mount management.  Linux / macOS
-        use ``ls -la``, ``cat``, ``tee``, and ``rm`` against the mounted
-        ESP path; Windows dispatches PowerShell ``Get-ChildItem``,
-        ``Get-Content``, ``Set-Content``, and ``Remove-Item``.  This
+        use ``ls -la``, ``base64`` (through ``sh``), and ``rm`` against the
+        mounted ESP path; Windows dispatches PowerShell ``Get-ChildItem``,
+        ``ReadAllBytes`` / ``WriteAllBytes``, and ``Remove-Item``.  This
         choice keeps the package free of the additional file-operator
         dependency and matches the established pattern across every
         ``codecraftai-sysman-*`` Layer-3 feature.
+
+    Binary content (MYT-194):
+        The runner's stdin / stdout are text, so every ESP file read and
+        write goes through one base64 channel, whatever the content:
+        ``read_esp_file`` and the write idempotency probe read the file as
+        base64 (``base64 < <file>`` through ``sh`` on Linux / macOS,
+        ``[Convert]::ToBase64String([IO.File]::ReadAllBytes(...))`` on
+        Windows) and decode it here; ``write_esp_file`` sends base64 on
+        stdin that the host decodes into the file (``base64 --decode``
+        through ``sh``, ``WriteAllBytes`` on Windows).  Text and binary
+        files (EFI images, capsules, fonts) round-trip byte for byte.
 
     Path normalization:
         Linux / macOS use forward-slash POSIX paths.  Windows accepts
         both forward-slash and backslash and normalises to backslash
         internally (PowerShell is comfortable with either).  The
         recorded ``command`` field in the result shows the path as-given
-        by the caller after host-OS normalization.
+        by the caller after host-OS normalization.  A path with a ``..``
+        segment is rejected by every file verb (reads raise
+        :class:`UefiEspQueryError`, writes return ``FAILED``) so a file
+        verb cannot reach outside the ESP.
 
     Mount idempotency:
         ``mount_esp`` short-circuits to ``SKIPPED`` when
@@ -45,11 +59,20 @@
         requested mountpoint.  ``unmount_esp`` short-circuits when the
         ESP is not mounted at the named target.
 
+    Linux mountpoint tracking:
+        On Linux the probes look at ``config.default_mountpoint_linux``
+        until ``mount_esp`` mounts (or finds) the ESP somewhere else;
+        from then on this manager's probes and file verbs use that
+        mountpoint, until ``unmount_esp`` releases it.  ``mount_esp`` and
+        ``unmount_esp`` always test the mountpoint they were given.
+
     Elevation policy:
         Writes pass ``elevated=True`` when ``config.elevated`` is True;
         reads never elevate.
 """
 
+import base64
+import binascii
 import json
 import os
 
@@ -77,6 +100,8 @@ _DEFAULT_LS = "ls"
 _DEFAULT_CAT = "cat"
 _DEFAULT_TEE = "tee"
 _DEFAULT_RM = "rm"
+_DEFAULT_SH = "sh"
+_DEFAULT_BASE64 = "base64"
 _DEFAULT_DISKUTIL = "diskutil"
 _DEFAULT_MOUNTVOL = "mountvol"
 _DEFAULT_POWERSHELL = "powershell"
@@ -84,6 +109,39 @@ _DEFAULT_LINUX_MOUNTPOINT = "/boot/efi"
 _DEFAULT_DARWIN_MOUNTPOINT = "/Volumes/EFI"
 _DEFAULT_WINDOWS_DRIVE_LETTER = "S"
 _DEFAULT_DARWIN_ESP_DEVICE = "disk0s1"
+
+# Stable token recorded when an ESP-relative path would leave the ESP.
+_ESP_PATH_ESCAPE_TOKEN = "esp_path_escapes_mountpoint"
+
+# POSIX shell fragments for the binary-safe file channel.  The tool and the
+# file are passed as positional parameters ("$1", "$2"), never pasted into
+# the script text, so no path can be read as shell syntax.
+_SH_BASE64_DECODE_TO_FILE = '"$1" --decode > "$2"'
+_SH_BASE64_ENCODE_FILE = '"$1" < "$2"'
+
+# Every character the PowerShell tokenizer accepts as a single quote
+# (ASCII apostrophe plus the four typographic forms).  Each one ends a
+# single-quoted literal unless it is doubled.
+_POWERSHELL_SINGLE_QUOTE_CHARS = "'\u2018\u2019\u201a\u201b"
+
+
+def _ps_escape_single_quoted(*, value: str) -> str:
+    """
+        Escape a string for inclusion inside a PowerShell single-quoted
+        literal, so it cannot end the literal and run as script (MYT-672).
+
+        :param value: Raw text.
+
+        :returns: The text with every PowerShell single-quote character
+                  doubled.
+    """
+    chunks: list[str] = []
+    for ch in value:
+        chunks.append(ch)
+        if ch in _POWERSHELL_SINGLE_QUOTE_CHARS:
+            chunks.append(ch)
+    rtnval = "".join(chunks)
+    return rtnval
 
 
 UefiEspActionStatus = ActionStatus
@@ -106,9 +164,16 @@ class UefiEspManagerConfig(FeatureConfig):
         :param mount_path: Path / argv-name of ``mount``.
         :param umount_path: Path / argv-name of ``umount``.
         :param ls_path: Path / argv-name of ``ls``.
-        :param cat_path: Path / argv-name of ``cat``.
-        :param tee_path: Path / argv-name of ``tee``.
+        :param cat_path: No longer used (reads go through ``base64``,
+                         MYT-194); kept so existing configurations load.
+        :param tee_path: No longer used (writes go through ``base64``,
+                         MYT-194); kept so existing configurations load.
         :param rm_path: Path / argv-name of ``rm``.
+        :param sh_path: Path / argv-name of the POSIX shell used for the
+                        binary-safe file channel (Linux / macOS).
+        :param base64_path: Path / argv-name of ``base64`` (Linux /
+                            macOS), used to carry content that is not
+                            valid UTF-8 over the runner's text channel.
         :param diskutil_path: Path / argv-name of ``diskutil``.
         :param mountvol_path: Path / argv-name of ``mountvol``.
         :param powershell_path: Path / argv-name of ``powershell``.
@@ -138,6 +203,8 @@ class UefiEspManagerConfig(FeatureConfig):
     default_mountpoint_macos: str = _DEFAULT_DARWIN_MOUNTPOINT
     default_drive_letter_windows: str = _DEFAULT_WINDOWS_DRIVE_LETTER
     darwin_esp_device: str = _DEFAULT_DARWIN_ESP_DEVICE
+    sh_path: str = _DEFAULT_SH
+    base64_path: str = _DEFAULT_BASE64
 
 
 @dataclass
@@ -286,6 +353,10 @@ class UefiEspManager(BaseFeatureManager):
             config = UefiEspManagerConfig()
         super().__init__(runner=runner, config=config)
         self._typed_config: UefiEspManagerConfig = config
+        # MYT-487: the Linux mountpoint this manager last mounted the ESP
+        # at (or found it at), so the probes look where the ESP really is
+        # instead of only at ``default_mountpoint_linux``.
+        self._linux_active_mountpoint: Optional[str] = None
         return
 
     @property
@@ -352,9 +423,11 @@ class UefiEspManager(BaseFeatureManager):
 
             :returns: A list of :class:`UefiEspFileInfo`.
             :raises UefiEspQueryError: When the ESP is not mounted, the
-                                       host OS is unsupported, or the
+                                       host OS is unsupported, the path
+                                       has a ``..`` segment, or the
                                        underlying tool fails.
         """
+        self._require_path_inside_esp(verb="list_esp_contents", relative=path)
         mountpoint = self._require_mounted_path(verb="list_esp_contents")
 
         if self._host_os == HOST_OS_LINUX:
@@ -387,9 +460,11 @@ class UefiEspManager(BaseFeatureManager):
 
             :returns: A :class:`UefiEspFileContent`.
             :raises UefiEspQueryError: When the ESP is not mounted, the
-                                       host OS is unsupported, or the
+                                       host OS is unsupported, the path
+                                       has a ``..`` segment, or the
                                        underlying tool fails.
         """
+        self._require_path_inside_esp(verb="read_esp_file", relative=path)
         mountpoint = self._require_mounted_path(verb="read_esp_file")
 
         if self._host_os == HOST_OS_LINUX:
@@ -452,6 +527,8 @@ class UefiEspManager(BaseFeatureManager):
         # Idempotency: short-circuit if already mounted at the target.
         already_mounted = self._safe_check_mount_match(target=target)
         if already_mounted is True:
+            if self._host_os == HOST_OS_LINUX:
+                self._linux_active_mountpoint = target
             skipped = self._wrap_result(
                 status=self.status_class.SKIPPED,
                 detail="ESP already mounted at requested mountpoint",
@@ -464,6 +541,9 @@ class UefiEspManager(BaseFeatureManager):
 
         if self._host_os == HOST_OS_LINUX:
             rtnval = self._dispatch_linux_mount_esp(target=target)
+            if rtnval.status == self.status_class.SUCCESS:
+                # MYT-487: later probes and file verbs look here.
+                self._linux_active_mountpoint = target
         elif self._host_os == HOST_OS_DARWIN:
             rtnval = self._dispatch_darwin_mount_esp(target=target)
         elif self._host_os == HOST_OS_WINDOWS:
@@ -505,8 +585,17 @@ class UefiEspManager(BaseFeatureManager):
             )
             return rtnval
 
-        currently_mounted = self._safe_is_esp_mounted()
+        if self._host_os == HOST_OS_LINUX:
+            # MYT-487: test the mountpoint that is about to be unmounted,
+            # not the configured default.
+            currently_mounted: Optional[bool] = (
+                self._dispatch_linux_is_esp_mounted(mountpoint=target)
+            )
+        else:
+            currently_mounted = self._safe_is_esp_mounted()
         if currently_mounted is False:
+            if self._host_os == HOST_OS_LINUX:
+                self._forget_linux_mountpoint(target=target)
             skipped = self._wrap_result(
                 status=self.status_class.SKIPPED,
                 detail="ESP is not mounted",
@@ -519,6 +608,8 @@ class UefiEspManager(BaseFeatureManager):
 
         if self._host_os == HOST_OS_LINUX:
             rtnval = self._dispatch_linux_unmount_esp(target=target)
+            if rtnval.status == self.status_class.SUCCESS:
+                self._forget_linux_mountpoint(target=target)
         elif self._host_os == HOST_OS_DARWIN:
             rtnval = self._dispatch_darwin_unmount_esp(target=target)
         elif self._host_os == HOST_OS_WINDOWS:
@@ -544,11 +635,26 @@ class UefiEspManager(BaseFeatureManager):
             Mount precondition: when the ESP is not mounted, returns
             ``FAILED`` with a stable detail and invokes no command.
 
-            :param path: ESP-relative target path.
+            :param path: ESP-relative target path.  A path with a ``..``
+                         segment returns ``FAILED`` and invokes no
+                         command.
             :param content: Raw bytes to write.
 
             :returns: The :class:`UefiEspActionResult`.
         """
+        path_violation = self._find_path_violation(relative=path)
+        if path_violation is not None:
+            rejected = self._wrap_result(
+                status=self.status_class.FAILED,
+                detail=path_violation,
+                command=None,
+                stderr=_ESP_PATH_ESCAPE_TOKEN,
+                path=path,
+                mountpoint=None,
+                host_os=self._host_os,
+            )
+            return rejected
+
         if self._config.dry_run:
             assumed_mountpoint = self._resolve_mountpoint(mountpoint=None)
             joined = self._join_esp_path(
@@ -638,10 +744,25 @@ class UefiEspManager(BaseFeatureManager):
             Mount precondition: when the ESP is not mounted, returns
             ``FAILED`` with a stable detail and invokes no command.
 
-            :param path: ESP-relative path.
+            :param path: ESP-relative path.  A path with a ``..``
+                         segment returns ``FAILED`` and invokes no
+                         command.
 
             :returns: The :class:`UefiEspActionResult`.
         """
+        path_violation = self._find_path_violation(relative=path)
+        if path_violation is not None:
+            rejected = self._wrap_result(
+                status=self.status_class.FAILED,
+                detail=path_violation,
+                command=None,
+                stderr=_ESP_PATH_ESCAPE_TOKEN,
+                path=path,
+                mountpoint=None,
+                host_os=self._host_os,
+            )
+            return rejected
+
         if self._config.dry_run:
             assumed_mountpoint = self._resolve_mountpoint(mountpoint=None)
             joined = self._join_esp_path(
@@ -708,8 +829,20 @@ class UefiEspManager(BaseFeatureManager):
     # Linux dispatch helpers
     # ------------------------------------------------------------------
 
-    def _dispatch_linux_get_esp_info(self) -> UefiEspInfo:
-        target = self._typed_config.default_mountpoint_linux
+    def _dispatch_linux_get_esp_info(
+        self,
+        *,
+        mountpoint: Optional[str] = None,
+    ) -> UefiEspInfo:
+        """
+            :param mountpoint: The mountpoint to probe.  When ``None``,
+                               the mountpoint this manager last mounted
+                               the ESP at, else the configured default.
+        """
+        if mountpoint is not None:
+            target = mountpoint
+        else:
+            target = self._resolve_linux_probe_mountpoint()
 
         findmnt_command = [
             self._typed_config.findmnt_path,
@@ -720,14 +853,14 @@ class UefiEspManager(BaseFeatureManager):
             list(findmnt_command), elevated=False,
         )
         device: Optional[str] = None
-        mountpoint: Optional[str] = None
+        found_mountpoint: Optional[str] = None
         filesystem: Optional[str] = None
 
         if findmnt_result.exit_code == 0:
             parsed = self._parse_findmnt_json(text=findmnt_result.stdout or "")
             if parsed is not None:
                 device = parsed.get("source")
-                mountpoint = parsed.get("target")
+                found_mountpoint = parsed.get("target")
                 filesystem = parsed.get("fstype")
 
         # Best-effort lsblk for size info.
@@ -749,16 +882,28 @@ class UefiEspManager(BaseFeatureManager):
 
         rtnval = UefiEspInfo(
             device=device,
-            mountpoint=mountpoint,
-            mounted=mountpoint is not None,
+            mountpoint=found_mountpoint,
+            mounted=found_mountpoint is not None,
             filesystem=filesystem,
             size_bytes=size_bytes,
             host_os=self._host_os,
         )
         return rtnval
 
-    def _dispatch_linux_is_esp_mounted(self) -> bool:
-        target = self._typed_config.default_mountpoint_linux
+    def _dispatch_linux_is_esp_mounted(
+        self,
+        *,
+        mountpoint: Optional[str] = None,
+    ) -> bool:
+        """
+            :param mountpoint: The mountpoint to probe.  When ``None``,
+                               the mountpoint this manager last mounted
+                               the ESP at, else the configured default.
+        """
+        if mountpoint is not None:
+            target = mountpoint
+        else:
+            target = self._resolve_linux_probe_mountpoint()
         command = [self._typed_config.findmnt_path, target]
         run_result = self._runner.run(list(command), elevated=False)
         rtnval = run_result.exit_code == 0
@@ -792,17 +937,7 @@ class UefiEspManager(BaseFeatureManager):
         path: str,
     ) -> UefiEspFileContent:
         full_path = self._join_esp_path(mountpoint=mountpoint, relative=path)
-        command = [self._typed_config.cat_path, full_path]
-        run_result = self._runner.run(list(command), elevated=False)
-        if run_result.exit_code != 0:
-            raise UefiEspQueryError(
-                command=command,
-                exit_code=run_result.exit_code,
-                stderr=run_result.stderr,
-            )
-
-        raw = run_result.stdout or ""
-        rtnval = self._wrap_read_content(path=full_path, raw_text=raw)
+        rtnval = self._read_file_through_base64(full_path=full_path)
         return rtnval
 
     def _dispatch_linux_mount_esp(
@@ -856,12 +991,16 @@ class UefiEspManager(BaseFeatureManager):
         relative_path: str,
         mountpoint: str,
     ) -> UefiEspActionResult:
-        command = [self._typed_config.tee_path, full_path]
-        decoded = self._payload_to_text(content=content)
+        # MYT-194: the runner's stdin is text; every write travels as
+        # base64 and is decoded on the host, text or binary alike.
+        command = self._build_posix_binary_write_command(
+            full_path=full_path,
+        )
+        payload = self._payload_to_base64(content=content)
         rtnval = self._dispatch(
             command=command,
             detail=relative_path,
-            stdin=decoded,
+            stdin=payload,
             operation="write_esp_file",
             path=relative_path,
             mountpoint=mountpoint,
@@ -990,17 +1129,7 @@ class UefiEspManager(BaseFeatureManager):
         path: str,
     ) -> UefiEspFileContent:
         full_path = self._join_esp_path(mountpoint=mountpoint, relative=path)
-        command = [self._typed_config.cat_path, full_path]
-        run_result = self._runner.run(list(command), elevated=False)
-        if run_result.exit_code != 0:
-            raise UefiEspQueryError(
-                command=command,
-                exit_code=run_result.exit_code,
-                stderr=run_result.stderr,
-            )
-
-        raw = run_result.stdout or ""
-        rtnval = self._wrap_read_content(path=full_path, raw_text=raw)
+        rtnval = self._read_file_through_base64(full_path=full_path)
         return rtnval
 
     def _dispatch_darwin_mount_esp(
@@ -1044,12 +1173,16 @@ class UefiEspManager(BaseFeatureManager):
         relative_path: str,
         mountpoint: str,
     ) -> UefiEspActionResult:
-        command = [self._typed_config.tee_path, full_path]
-        decoded = self._payload_to_text(content=content)
+        # MYT-194: the runner's stdin is text; every write travels as
+        # base64 and is decoded on the host, text or binary alike.
+        command = self._build_posix_binary_write_command(
+            full_path=full_path,
+        )
+        payload = self._payload_to_base64(content=content)
         rtnval = self._dispatch(
             command=command,
             detail=relative_path,
-            stdin=decoded,
+            stdin=payload,
             operation="write_esp_file",
             path=relative_path,
             mountpoint=mountpoint,
@@ -1168,7 +1301,9 @@ class UefiEspManager(BaseFeatureManager):
             self._typed_config.powershell_path,
             "-NoProfile",
             "-Command",
-            "Get-ChildItem -LiteralPath '{}' | ConvertTo-Json".format(full_path),
+            "Get-ChildItem -LiteralPath '{}' | ConvertTo-Json".format(
+                _ps_escape_single_quoted(value=full_path),
+            ),
         ]
         run_result = self._runner.run(list(command), elevated=False)
         if run_result.exit_code != 0:
@@ -1190,22 +1325,7 @@ class UefiEspManager(BaseFeatureManager):
         path: str,
     ) -> UefiEspFileContent:
         full_path = self._join_esp_path(mountpoint=mountpoint, relative=path)
-        command = [
-            self._typed_config.powershell_path,
-            "-NoProfile",
-            "-Command",
-            "Get-Content -LiteralPath '{}' -Raw".format(full_path),
-        ]
-        run_result = self._runner.run(list(command), elevated=False)
-        if run_result.exit_code != 0:
-            raise UefiEspQueryError(
-                command=command,
-                exit_code=run_result.exit_code,
-                stderr=run_result.stderr,
-            )
-
-        raw = run_result.stdout or ""
-        rtnval = self._wrap_read_content(path=full_path, raw_text=raw)
+        rtnval = self._read_file_through_base64(full_path=full_path)
         return rtnval
 
     def _dispatch_windows_mount_esp(
@@ -1258,23 +1378,17 @@ class UefiEspManager(BaseFeatureManager):
         relative_path: str,
         mountpoint: str,
     ) -> UefiEspActionResult:
-        decoded = self._payload_to_text(content=content)
-        # PowerShell ``Set-Content`` accepts the payload via stdin when
-        # the surrounding runner does not allow escaping the content
-        # safely on the command line.  We forward ``decoded`` as stdin.
-        command = [
-            self._typed_config.powershell_path,
-            "-NoProfile",
-            "-Command",
-            (
-                "$payload = [Console]::In.ReadToEnd(); "
-                "Set-Content -LiteralPath '{}' -Value $payload -NoNewline"
-            ).format(full_path),
-        ]
+        # MYT-194: every write travels as base64 on stdin and is written
+        # with WriteAllBytes, text or binary alike.
+        payload = self._payload_to_base64(content=content)
+        command = self._build_windows_write_command(
+            full_path=full_path,
+            content=content,
+        )
         rtnval = self._dispatch(
             command=command,
             detail=relative_path,
-            stdin=decoded,
+            stdin=payload,
             operation="write_esp_file",
             path=relative_path,
             mountpoint=mountpoint,
@@ -1295,7 +1409,7 @@ class UefiEspManager(BaseFeatureManager):
             "-NoProfile",
             "-Command",
             "if (Test-Path -LiteralPath '{}') {{ exit 0 }} else {{ exit 1 }}".format(
-                full_path,
+                _ps_escape_single_quoted(value=full_path),
             ),
         ]
         probe_result = self._runner.run(list(probe_command), elevated=False)
@@ -1314,7 +1428,9 @@ class UefiEspManager(BaseFeatureManager):
             self._typed_config.powershell_path,
             "-NoProfile",
             "-Command",
-            "Remove-Item -LiteralPath '{}' -Force".format(full_path),
+            "Remove-Item -LiteralPath '{}' -Force".format(
+                _ps_escape_single_quoted(value=full_path),
+            ),
         ]
         rtnval = self._dispatch(
             command=command,
@@ -1351,6 +1467,31 @@ class UefiEspManager(BaseFeatureManager):
             rtnval = ""
         return rtnval
 
+    def _resolve_linux_probe_mountpoint(self) -> str:
+        """
+            The Linux mountpoint the ESP probes look at: the one this
+            manager last mounted the ESP at (MYT-487), else
+            ``config.default_mountpoint_linux``.
+        """
+        if self._linux_active_mountpoint is not None:
+            rtnval = self._linux_active_mountpoint
+        else:
+            rtnval = self._typed_config.default_mountpoint_linux
+        return rtnval
+
+    def _forget_linux_mountpoint(self, *, target: str) -> None:
+        """
+            Drop the remembered Linux mountpoint once ``target`` is no
+            longer mounted, so the probes go back to the configured
+            default.
+
+            :param target: The mountpoint that was unmounted.
+        """
+        remembered = self._linux_active_mountpoint
+        if remembered is not None and remembered.rstrip("/") == target.rstrip("/"):
+            self._linux_active_mountpoint = None
+        return
+
     def _extract_drive_letter(self, *, mountpoint: str) -> str:
         # Accept "S", "S:", "S:\\", or "S:/" forms.
         cleaned = mountpoint.strip()
@@ -1376,7 +1517,11 @@ class UefiEspManager(BaseFeatureManager):
             fails.
         """
         try:
-            info = self.get_esp_info()
+            if self._host_os == HOST_OS_LINUX:
+                # MYT-487: ask about the requested mountpoint itself.
+                info = self._dispatch_linux_get_esp_info(mountpoint=target)
+            else:
+                info = self.get_esp_info()
         except UefiEspQueryError:
             rtnval: Optional[bool] = None
             return rtnval
@@ -1429,18 +1574,15 @@ class UefiEspManager(BaseFeatureManager):
         *,
         full_path: str,
     ) -> Optional[bytes]:
-        # Probe via host-OS read.  Returns ``None`` on any error so the
-        # caller proceeds with the write.
-        if self._host_os in (HOST_OS_LINUX, HOST_OS_DARWIN):
-            command = [self._typed_config.cat_path, full_path]
-        elif self._host_os == HOST_OS_WINDOWS:
-            command = [
-                self._typed_config.powershell_path,
-                "-NoProfile",
-                "-Command",
-                "Get-Content -LiteralPath '{}' -Raw".format(full_path),
-            ]
-        else:
+        """
+            Read the current bytes of ``full_path`` for the idempotency
+            probe through the base64 channel (MYT-194).  Returns ``None``
+            on any error so the caller proceeds with the write.
+
+            :param full_path: Full path on the mounted ESP.
+        """
+        command = self._build_read_base64_command(full_path=full_path)
+        if command is None:
             rtnval: Optional[bytes] = None
             return rtnval
 
@@ -1449,8 +1591,77 @@ class UefiEspManager(BaseFeatureManager):
             rtnval = None
             return rtnval
 
-        raw = run_result.stdout or ""
-        rtnval = raw.encode("utf-8", errors="surrogateescape")
+        try:
+            rtnval = base64.b64decode(run_result.stdout or "")
+        except (binascii.Error, ValueError):
+            rtnval = None
+        return rtnval
+
+    def _build_read_base64_command(self, *, full_path: str) -> Optional[list[str]]:
+        """
+            Build the argv that prints ``full_path`` as base64 on stdout
+            (MYT-194): ``sh -c '"$1" < "$2"' sh base64 <path>`` on Linux /
+            macOS, ``ToBase64String(ReadAllBytes(...))`` on Windows.
+
+            :param full_path: Full path on the mounted ESP.
+
+            :returns: The argv list, or ``None`` on an unsupported host OS.
+        """
+        if self._host_os in (HOST_OS_LINUX, HOST_OS_DARWIN):
+            rtnval: Optional[list[str]] = [
+                self._typed_config.sh_path,
+                "-c",
+                _SH_BASE64_ENCODE_FILE,
+                self._typed_config.sh_path,
+                self._typed_config.base64_path,
+                full_path,
+            ]
+        elif self._host_os == HOST_OS_WINDOWS:
+            ps_command = (
+                "[System.Convert]::ToBase64String("
+                "[System.IO.File]::ReadAllBytes('{}'))"
+            ).format(_ps_escape_single_quoted(value=full_path))
+            rtnval = [
+                self._typed_config.powershell_path,
+                "-NoProfile",
+                "-Command",
+                ps_command,
+            ]
+        else:
+            rtnval = None
+        return rtnval
+
+    def _read_file_through_base64(self, *, full_path: str) -> UefiEspFileContent:
+        """
+            Read a file through the base64 channel and return its exact
+            bytes (MYT-194).
+
+            :param full_path: Full path on the mounted ESP.
+
+            :returns: A :class:`UefiEspFileContent`.
+            :raises UefiEspQueryError: When the tool fails or prints
+                                       something that is not base64.
+        """
+        command = self._build_read_base64_command(full_path=full_path)
+        run_result = self._runner.run(list(command), elevated=False)
+        if run_result.exit_code != 0:
+            raise UefiEspQueryError(
+                command=command,
+                exit_code=run_result.exit_code,
+                stderr=run_result.stderr,
+            )
+
+        try:
+            content = base64.b64decode(run_result.stdout or "")
+        except (binascii.Error, ValueError) as decode_err:
+            raise UefiEspQueryError(
+                command=command,
+                exit_code=run_result.exit_code,
+                stderr=run_result.stderr,
+                message="the file read did not return base64: {}".format(decode_err),
+            ) from decode_err
+
+        rtnval = self._wrap_read_bytes(path=full_path, content=content)
         return rtnval
 
     def _require_mounted_path(self, *, verb: str) -> str:
@@ -1463,6 +1674,46 @@ class UefiEspManager(BaseFeatureManager):
             raise UefiEspQueryError(message=err_msg)
         rtnval = info.mountpoint
         return rtnval
+
+    def _find_path_violation(self, *, relative: str) -> Optional[str]:
+        """
+            Check that an ESP-relative path stays on the ESP (MYT-672).
+
+            A leading separator is fine (``"/EFI"`` means the ESP's own
+            root).  A ``..`` segment is not: joined to the mountpoint it
+            would name a location outside the partition.
+
+            :param relative: The caller's ESP-relative path.
+
+            :returns: A ``detail`` string naming the problem, or ``None``
+                      when the path is acceptable.
+        """
+        segments = relative.replace("\\", "/").split("/")
+        for segment in segments:
+            if segment.strip() == "..":
+                rtnval: Optional[str] = (
+                    "{}: '..' is not allowed in an ESP-relative path: {!r}".format(
+                        _ESP_PATH_ESCAPE_TOKEN, relative,
+                    )
+                )
+                return rtnval
+        rtnval = None
+        return rtnval
+
+    def _require_path_inside_esp(self, *, verb: str, relative: str) -> None:
+        """
+            Raise for a read verb whose path would leave the ESP.
+
+            :param verb: The verb name, for the message.
+            :param relative: The caller's ESP-relative path.
+
+            :raises UefiEspQueryError: When the path has a ``..`` segment.
+        """
+        path_violation = self._find_path_violation(relative=relative)
+        if path_violation is not None:
+            err_msg = "{}: {}".format(verb, path_violation)
+            raise UefiEspQueryError(message=err_msg)
+        return
 
     def _join_esp_path(self, *, mountpoint: str, relative: str) -> str:
         normalised = self._normalise_relative_path(relative=relative)
@@ -1487,20 +1738,80 @@ class UefiEspManager(BaseFeatureManager):
             rtnval = relative.replace("\\", "/")
         return rtnval
 
-    def _payload_to_text(self, *, content: bytes) -> str:
-        try:
-            rtnval = content.decode("utf-8")
-        except UnicodeDecodeError:
-            rtnval = content.decode("utf-8", errors="surrogateescape")
+    def _payload_to_base64(self, *, content: bytes) -> str:
+        """
+            Encode raw bytes as base64 text (76-column lines) for the
+            binary-safe file channel.
+
+            :param content: Raw bytes.
+
+            :returns: ASCII base64 text.
+        """
+        rtnval = base64.encodebytes(content).decode("ascii")
         return rtnval
 
-    def _wrap_read_content(
+    def _build_posix_binary_write_command(
+        self,
+        *,
+        full_path: str,
+    ) -> list[str]:
+        """
+            Build the Linux / macOS argv that decodes base64 from stdin
+            into ``full_path``.
+
+            :param full_path: Full path on the mounted ESP.
+
+            :returns: The argv list.
+        """
+        rtnval = [
+            self._typed_config.sh_path,
+            "-c",
+            _SH_BASE64_DECODE_TO_FILE,
+            self._typed_config.sh_path,
+            self._typed_config.base64_path,
+            full_path,
+        ]
+        return rtnval
+
+    def _build_windows_write_command(
+        self,
+        *,
+        full_path: str,
+        content: bytes,
+    ) -> list[str]:
+        """
+            Build the PowerShell argv that writes the base64-decoded stdin
+            to ``full_path`` with ``WriteAllBytes`` (MYT-194: one channel
+            for text and binary content alike).
+
+            :param full_path: Full path on the mounted ESP.
+            :param content: The bytes that will be written (not used to
+                            pick a channel any more).
+
+            :returns: The argv list.
+        """
+        quoted_path = _ps_escape_single_quoted(value=full_path)
+        # MYT-194: one base64 channel for every write.
+        ps_command = (
+            "$payload = [Console]::In.ReadToEnd(); "
+            "[System.IO.File]::WriteAllBytes('{}', "
+            "[System.Convert]::FromBase64String($payload))"
+        ).format(quoted_path)
+        rtnval = [
+            self._typed_config.powershell_path,
+            "-NoProfile",
+            "-Command",
+            ps_command,
+        ]
+        return rtnval
+
+    def _wrap_read_bytes(
         self,
         *,
         path: str,
-        raw_text: str,
+        content: bytes,
     ) -> UefiEspFileContent:
-        encoded = raw_text.encode("utf-8", errors="surrogateescape")
+        encoded = content
         is_text = self._is_probably_text(content=encoded)
         encoding: Optional[str]
         if is_text:
@@ -1597,17 +1908,14 @@ class UefiEspManager(BaseFeatureManager):
         content: bytes,
     ) -> Optional[list[str]]:
         if self._host_os in (HOST_OS_LINUX, HOST_OS_DARWIN):
-            rtnval = [self._typed_config.tee_path, full_path]
+            rtnval = self._build_posix_binary_write_command(
+                full_path=full_path,
+            )
         elif self._host_os == HOST_OS_WINDOWS:
-            rtnval = [
-                self._typed_config.powershell_path,
-                "-NoProfile",
-                "-Command",
-                (
-                    "$payload = [Console]::In.ReadToEnd(); "
-                    "Set-Content -LiteralPath '{}' -Value $payload -NoNewline"
-                ).format(full_path),
-            ]
+            rtnval = self._build_windows_write_command(
+                full_path=full_path,
+                content=content,
+            )
         else:
             rtnval = None
         return rtnval
@@ -1624,7 +1932,9 @@ class UefiEspManager(BaseFeatureManager):
                 self._typed_config.powershell_path,
                 "-NoProfile",
                 "-Command",
-                "Remove-Item -LiteralPath '{}' -Force".format(full_path),
+                "Remove-Item -LiteralPath '{}' -Force".format(
+                    _ps_escape_single_quoted(value=full_path),
+                ),
             ]
         else:
             rtnval = None

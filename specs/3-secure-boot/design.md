@@ -214,8 +214,8 @@ The abstract `slot` parameter maps per host OS:
 | `get_secure_boot_state` | `mokutil --sb-state`; secondary `efivar -n 8be4df61-93ca-11d2-aa0d-00e098032b8c-SecureBoot -p` |
 | `get_secure_boot_policy` | `mokutil --list-enrolled`; `efivar -l` to enumerate slot variables |
 | `list_enrolled_keys` | `mokutil --list-enrolled` (MOK); parse `efivar` output for `PK`/`KEK`/`db`/`dbx` |
-| `enroll_mok_key` | `mokutil --import <certificate_path>` |
-| `reset_mok` | `mokutil --delete <key_fingerprint>` |
+| `enroll_mok_key` | `sh -c <script> sh mokutil <certificate_path>`: `mokutil --generate-hash` (password from the credential, twice on stdin) into a private hash file, then `mokutil --import <certificate_path> --hash-file <file>` (D38 / MYT-643) |
+| `reset_mok` | `sh -c <script> sh mokutil <sha1> sha1sum`: `mokutil --export` into a private directory, the `MOK-*.der` whose `sha1sum` is `<sha1>`, the hash file as above, then `mokutil --delete <der_file> --hash-file <file>` (D38 / MYT-643) |
 | `set_secure_boot_mode` | returns `FAILED` unconditionally |
 
 ### Darwin
@@ -393,7 +393,7 @@ surfaced as `UefiSecureBootActionResult` with `status=FAILED`.
 **Validates: Requirements 3.3**
 
 ### Property 13: Enroll MOK — Linux Command
-*For any* `enroll_mok_key(path)` on Linux, the system constructs `mokutil --import <path>` with `elevated=True` when configured.
+*For any* `enroll_mok_key(path, credential)` on Linux, the system constructs the `mokutil --import <path> --hash-file <file>` script with `elevated=True` when configured, the password only on stdin (D38 / MYT-643).
 **Validates: Requirements 4.1**
 
 ### Property 14: Enroll MOK — Darwin FAILED
@@ -409,7 +409,7 @@ surfaced as `UefiSecureBootActionResult` with `status=FAILED`.
 **Validates: Requirements 4.4**
 
 ### Property 17: Reset MOK — Linux Command
-*For any* `reset_mok(fingerprint)` on Linux, the system constructs `mokutil --delete <fingerprint>`.
+*For any* `reset_mok(fingerprint, credential)` on Linux, the system constructs the export-match-delete script that runs `mokutil --delete <der_file> --hash-file <file>` for the DER whose SHA-1 is `fingerprint` (D38 / MYT-643).
 **Validates: Requirements 5.1**
 
 ### Property 18: Reset MOK — Unsupported Host OSes

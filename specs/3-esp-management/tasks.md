@@ -70,11 +70,16 @@ tests at
 
 - [x] 15. Implement `list_esp_contents(path)` with mount precondition
 
-- [x] 16. Implement `read_esp_file(path)` with mount precondition
+- [x] 16. Implement `read_esp_file(path)` with mount precondition;
+  reads go through base64 (``sh -c '"$1" < "$2"' sh base64 <path>`` on
+  Linux/macOS, ``ToBase64String(ReadAllBytes(...))`` on Windows) so
+  binary files come back byte for byte (D38 / MYT-194).
 
 - [x] 17. Implement `write_esp_file(path, content)` — mount
-  precondition; byte-match idempotency; ICommandRunner-driven
-  ``tee`` (Linux/macOS) or ``Set-Content`` (Windows) writes.
+  precondition; byte-match idempotency (the probe reads through the
+  same base64 channel); ICommandRunner-driven writes through one base64
+  channel for all content, text or binary (``base64 --decode`` through
+  ``sh`` on Linux/macOS, ``WriteAllBytes`` on Windows; D38 / MYT-194).
   *Drift from contract:* the contract specifies
   `IFileOperator.write_bytes` delegation; this implementation routes
   every file-I/O verb through the same `ICommandRunner` to match the
