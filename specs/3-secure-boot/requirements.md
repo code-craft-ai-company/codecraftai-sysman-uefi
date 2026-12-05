@@ -112,9 +112,13 @@ next boot.
 
 #### Acceptance Criteria
 
-1. WHEN the coordinator calls `enroll_mok_key(certificate_path)` on a Linux host THE
-   SYSTEM SHALL invoke `mokutil --import <certificate_path>` via the command runner with
-   `elevated=True` when configured.
+1. WHEN the coordinator calls `enroll_mok_key(certificate_path, credential)` on a Linux
+   host THE SYSTEM SHALL invoke `mokutil --import <certificate_path> --hash-file <file>` via
+   the command runner with `elevated=True` when configured, where `<file>` is a private
+   (umask 077, `mktemp -d`) file made on the host by `mokutil --generate-hash` from the
+   credential's password, which is written to stdin and never put on argv; the file is
+   removed afterwards (D38 / MYT-643).  Without a credential THE SYSTEM SHALL return
+   `FAILED` (`mok_password_credential_required`) without running a command.
 2. WHEN the coordinator calls `enroll_mok_key(certificate_path)` on a macOS host THE
    SYSTEM SHALL NOT execute any command and SHALL return `UefiSecureBootActionResult`
    with status `FAILED` and a `detail` naming Apple's Boot Policy as the alternative
@@ -143,9 +147,14 @@ allow-list.
 
 #### Acceptance Criteria
 
-1. WHEN the coordinator calls `reset_mok(key_fingerprint)` on a Linux host THE SYSTEM
-   SHALL invoke `mokutil --delete <key_fingerprint>` via the command runner with
-   `elevated=True` when configured.
+1. WHEN the coordinator calls `reset_mok(key_fingerprint, credential)` on a Linux host THE
+   SYSTEM SHALL export the enrolled keys with `mokutil --export` into a private directory,
+   select the exported DER file whose SHA-1 equals the key's fingerprint, and invoke
+   `mokutil --delete <der_file> --hash-file <file>` (the hash file made as for
+   `enroll_mok_key`) via the command runner with `elevated=True` when configured
+   (`mokutil --delete` takes DER files; D38 / MYT-643).  WHEN no SHA-1 fingerprint can be
+   resolved for the key THE SYSTEM SHALL return `FAILED`
+   (`mok_sha1_fingerprint_unresolved`) without running a command.
 2. WHEN the coordinator calls `reset_mok(key_fingerprint)` on a macOS host THE SYSTEM
    SHALL return `UefiSecureBootActionResult` with status `FAILED` and a descriptive
    `detail`.

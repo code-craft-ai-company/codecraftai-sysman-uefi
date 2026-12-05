@@ -258,7 +258,7 @@ class UefiBootManager(BaseFeatureManager):
             :raises UefiBootQueryError: When the entry is not found.
         """
         all_entries = self.list_boot_entries()
-        target = entry_id.strip()
+        target = self._normalise_entry_id(entry_id=entry_id)
 
         for entry in all_entries:
             if entry.entry_id == target:
@@ -394,9 +394,13 @@ class UefiBootManager(BaseFeatureManager):
             )
             return rtnval
 
+        # MYT-486: the parsers lower-case every identifier, so the caller's
+        # identifier is normalised the same way before it is compared.
+        normalised_id = self._normalise_entry_id(entry_id=entry_id)
+
         existing = self._safe_list_boot_entries()
         if existing is not None:
-            present = any(entry.entry_id == entry_id for entry in existing)
+            present = any(entry.entry_id == normalised_id for entry in existing)
             if not present:
                 skipped = self._wrap_result(
                     status=self.status_class.SKIPPED,
@@ -408,7 +412,7 @@ class UefiBootManager(BaseFeatureManager):
                 return skipped
 
         if self._host_os == HOST_OS_LINUX:
-            rtnval = self._dispatch_linux_delete_boot_entry(entry_id=entry_id)
+            rtnval = self._dispatch_linux_delete_boot_entry(entry_id=normalised_id)
         elif self._host_os == HOST_OS_WINDOWS:
             rtnval = self._dispatch_windows_delete_boot_entry(entry_id=entry_id)
         else:
@@ -440,8 +444,13 @@ class UefiBootManager(BaseFeatureManager):
             )
             return rtnval
 
+        # MYT-486: compare in the parsers' normalised form.
+        normalised_order = [
+            self._normalise_entry_id(entry_id=item) for item in order_copy
+        ]
+
         current = self._safe_get_boot_order()
-        if current is not None and current == order_copy:
+        if current is not None and current == normalised_order:
             skipped = self._wrap_result(
                 status=self.status_class.SKIPPED,
                 detail="boot order already matches",
@@ -452,7 +461,7 @@ class UefiBootManager(BaseFeatureManager):
             return skipped
 
         if self._host_os == HOST_OS_LINUX:
-            rtnval = self._dispatch_linux_set_boot_order(order=order_copy)
+            rtnval = self._dispatch_linux_set_boot_order(order=normalised_order)
         elif self._host_os == HOST_OS_DARWIN:
             rtnval = self._build_failed_unsupported(
                 verb="set_boot_order",
@@ -492,8 +501,11 @@ class UefiBootManager(BaseFeatureManager):
             )
             return rtnval
 
+        # MYT-486: compare in the parsers' normalised form.
+        normalised_id = self._normalise_entry_id(entry_id=entry_id)
+
         current = self._safe_get_boot_next()
-        if current is not None and current == entry_id:
+        if current is not None and current == normalised_id:
             skipped = self._wrap_result(
                 status=self.status_class.SKIPPED,
                 detail="BootNext already set",
@@ -504,7 +516,7 @@ class UefiBootManager(BaseFeatureManager):
             return skipped
 
         if self._host_os == HOST_OS_LINUX:
-            rtnval = self._dispatch_linux_set_boot_next(entry_id=entry_id)
+            rtnval = self._dispatch_linux_set_boot_next(entry_id=normalised_id)
         elif self._host_os == HOST_OS_DARWIN:
             rtnval = self._build_failed_unsupported(
                 verb="set_boot_next",
@@ -975,6 +987,34 @@ class UefiBootManager(BaseFeatureManager):
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _normalise_entry_id(self, *, entry_id: str) -> str:
+        """
+            Normalise a caller-supplied entry identifier to the form the
+            host-OS parsers produce, so the two compare equal.
+
+            Linux: surrounding whitespace and an optional ``Boot`` prefix
+            are removed and the hex digits are lower-cased
+            (``"Boot001A"`` and ``"001A"`` both become ``"001a"``).
+            Windows: lower-cased.  macOS: only surrounding whitespace is
+            removed, because the ``bless`` identifiers are opaque.
+
+            :param entry_id: The identifier as the caller wrote it.
+
+            :returns: The normalised identifier.
+        """
+        rtnval = entry_id.strip()
+
+        if self._host_os == HOST_OS_LINUX:
+            has_boot_prefix = len(rtnval) == 8 and rtnval[:4].lower() == "boot"
+            if has_boot_prefix:
+                hex_part = rtnval[4:]
+                if all(ch in "0123456789abcdefABCDEF" for ch in hex_part):
+                    rtnval = hex_part
+            rtnval = rtnval.lower()
+        elif self._host_os == HOST_OS_WINDOWS:
+            rtnval = rtnval.lower()
+        return rtnval
 
     def _safe_list_boot_entries(self) -> Optional[list[UefiBootEntryInfo]]:
         """

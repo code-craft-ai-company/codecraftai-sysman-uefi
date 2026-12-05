@@ -9,7 +9,10 @@
                      efivars-immutable flag) and the
                      ``/sys/firmware/efi/efivars`` filesystem
         * Darwin  -> ``nvram``
-        * Windows -> PowerShell ``[UEFI]`` namespace (community module)
+        * Windows -> ``GetFirmwareEnvironmentVariableExW`` /
+                     ``SetFirmwareEnvironmentVariableExW`` through a
+                     P/Invoke wrapper this module compiles with
+                     PowerShell ``Add-Type`` (MYT-642)
 
     Per-host-OS dispatch:
         :class:`UefiVariableManager` records the running host OS once at
@@ -26,9 +29,16 @@
 
     Elevation policy:
         Writes pass ``elevated=True`` when ``config.elevated`` is True;
-        reads never elevate.
+        reads never elevate.  On Windows even a read needs
+        ``SeSystemEnvironmentPrivilege``, which only an elevated process
+        holds, so the session the runner uses must itself be elevated;
+        ``list_variables`` is not supported on Windows (no documented
+        enumeration API).
 """
 
+import base64
+import binascii
+import json
 import os
 
 from dataclasses import dataclass
@@ -58,6 +68,31 @@ _DEFAULT_NVRAM = "nvram"
 _DEFAULT_POWERSHELL = "powershell"
 _DEFAULT_CHATTR = "chattr"
 _DEFAULT_EFIVARS_DIR = "/sys/firmware/efi/efivars"
+_DEFAULT_SH = "sh"
+_DEFAULT_BASE64 = "base64"
+_DEFAULT_RM = "rm"
+
+
+# MYT-193: 'efivar -w' writes the contents of the file named by '-f'
+# (efivar src/efivar.c: 'case ACTION_WRITE | ACTION_PRINT:
+# prepare_data(datafile, ...)'; it never reads stdin) and the attributes
+# are '-A' (parsed with strtoul(optarg, NULL, 0); '-a' is --append).  The
+# runner's stdin is text, so the value travels as base64 and is decoded
+# on the host into a private (umask 077, mktemp) file that is removed
+# afterwards whatever the outcome.  Arguments: $1 efivar, $2 <guid>-<name>,
+# $3 attributes, $4 base64.
+_SH_EFIVAR_WRITE_STAGED_FILE = (
+    "umask 077\n"
+    "staged=$(mktemp) || exit 1\n"
+    "\"$4\" --decode > \"$staged\"\n"
+    "rc=$?\n"
+    "if [ \"$rc\" -eq 0 ]; then\n"
+    "    \"$1\" -n \"$2\" -w -A \"$3\" -f \"$staged\"\n"
+    "    rc=$?\n"
+    "fi\n"
+    "rm -f \"$staged\"\n"
+    "exit \"$rc\"\n"
+)
 
 
 # ----------------------------------------------------------------------
@@ -89,6 +124,11 @@ _ATTRIBUTE_NAME_TO_BIT = {
     "hardware error record":                 HARDWARE_ERROR_RECORD,
     "authenticated write access":            AUTHENTICATED_WRITE_ACCESS,
     "time based authenticated write access": TIME_BASED_AUTHENTICATED_WRITE_ACCESS,
+    # MYT-876: this is the spelling 'efivar --print' really emits
+    # ("Time-Based Authenticated Write Access", efivar src/efivar.c
+    # attribute_names[]).  The un-hyphenated key above is kept for callers
+    # and fixtures that already rely on it.
+    "time-based authenticated write access": TIME_BASED_AUTHENTICATED_WRITE_ACCESS,
     "append write":                          APPEND_WRITE,
 }
 
@@ -136,7 +176,13 @@ class UefiVariableManagerConfig(FeatureConfig):
         :param chattr_path: Path to ``chattr`` (Linux immutable-flag
                             handling).
         :param efivars_dir: Path to the Linux efivars filesystem (used
-                            for the ``chattr`` argv).
+                            for the ``chattr`` and ``rm`` argv).
+        :param sh_path: Path to ``sh`` (Linux; runs the staged-file
+                        ``efivar -w`` step).
+        :param base64_path: Path to ``base64`` (Linux; decodes the value
+                            into the staged file).
+        :param rm_path: Path to ``rm`` (Linux; deletes a variable by
+                        removing its efivarfs file).
     """
     override_host_os: Optional[str] = None
     efivar_path: str = _DEFAULT_EFIVAR
@@ -144,6 +190,9 @@ class UefiVariableManagerConfig(FeatureConfig):
     powershell_path: str = _DEFAULT_POWERSHELL
     chattr_path: str = _DEFAULT_CHATTR
     efivars_dir: str = _DEFAULT_EFIVARS_DIR
+    sh_path: str = _DEFAULT_SH
+    base64_path: str = _DEFAULT_BASE64
+    rm_path: str = _DEFAULT_RM
 
 
 @dataclass
@@ -274,6 +323,260 @@ def _looks_like_guid(value: str) -> bool:
             return rtnval
 
     rtnval = True
+    return rtnval
+
+
+# Every character the PowerShell tokenizer accepts as a single quote
+# (ASCII apostrophe plus the four typographic forms).  Each one ends a
+# single-quoted literal unless it is doubled.
+_POWERSHELL_SINGLE_QUOTE_CHARS = "'\u2018\u2019\u201a\u201b"
+
+
+def _ps_escape_single_quoted(*, value: str) -> str:
+    """
+        Escape a string for inclusion inside a PowerShell single-quoted
+        literal, so it cannot end the literal and run as script (MYT-642).
+
+        :param value: Raw text.
+
+        :returns: The text with every PowerShell single-quote character
+                  doubled.
+    """
+    chunks: list[str] = []
+    for ch in value:
+        chunks.append(ch)
+        if ch in _POWERSHELL_SINGLE_QUOTE_CHARS:
+            chunks.append(ch)
+    rtnval = "".join(chunks)
+    return rtnval
+
+
+# ----------------------------------------------------------------------
+# Windows firmware-variable wrapper (MYT-642)
+#
+# Windows exposes UEFI variables through two Kernel32 functions, declared
+# here exactly as Microsoft documents them (winbase.h, Kernel32.dll,
+# Windows 8 / Server 2012 and later):
+#
+#   DWORD GetFirmwareEnvironmentVariableExW(LPCWSTR lpName, LPCWSTR lpGuid,
+#       PVOID pBuffer, DWORD nSize, PDWORD pdwAttribubutes);
+#     https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfirmwareenvironmentvariableexw
+#     Returns the number of bytes stored, or 0 on failure (GetLastError).
+#
+#   BOOL SetFirmwareEnvironmentVariableExW(LPCWSTR lpName, LPCWSTR lpGuid,
+#       PVOID pValue, DWORD nSize, DWORD dwAttributes);
+#     https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setfirmwareenvironmentvariableexw
+#     "setting [nSize] to zero will result in the deletion of this variable"
+#     unless an append / authenticated-write attribute is set.
+#
+# lpGuid must be "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}".  Both functions
+# require the SE_SYSTEM_ENVIRONMENT_NAME privilege
+# ("SeSystemEnvironmentPrivilege"), which an elevated Administrator token
+# holds but has disabled, so the wrapper enables it with
+# OpenProcessToken / LookupPrivilegeValueW / AdjustTokenPrivileges first
+# and reports ERROR_NOT_ALL_ASSIGNED (not held) as an error.
+#
+# NOT RUN ON WINDOWS: the package's gate runs the command builders against
+# a mock runner only; this wrapper needs a run on a UEFI Windows host from
+# an elevated (SeSystemEnvironmentPrivilege) session to be confirmed.
+# ----------------------------------------------------------------------
+
+
+_WINDOWS_FIRMWARE_WRAPPER_CSHARP = """
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public class CcaiFirmwareVariable
+{
+    public uint Attributes;
+    public byte[] Value;
+}
+
+public static class CcaiUefiFirmware
+{
+    private const uint TOKEN_ADJUST_PRIVILEGES = 0x0020;
+    private const uint TOKEN_QUERY = 0x0008;
+    private const uint SE_PRIVILEGE_ENABLED = 0x00000002;
+    private const int ERROR_INSUFFICIENT_BUFFER = 122;
+    private const int ERROR_ENVVAR_NOT_FOUND = 203;
+    private const int ERROR_NOT_ALL_ASSIGNED = 1300;
+    private const uint MAX_VALUE_SIZE = 1024 * 1024;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LUID
+    {
+        public uint LowPart;
+        public int HighPart;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TOKEN_PRIVILEGES
+    {
+        public uint PrivilegeCount;
+        public LUID Luid;
+        public uint Attributes;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    private static extern uint GetFirmwareEnvironmentVariableExW(
+        string lpName, string lpGuid, byte[] pBuffer, uint nSize, out uint pdwAttribubutes);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetFirmwareEnvironmentVariableExW(
+        string lpName, string lpGuid, byte[] pValue, uint nSize, uint dwAttributes);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool LookupPrivilegeValueW(string lpSystemName, string lpName, out LUID lpLuid);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AdjustTokenPrivileges(IntPtr TokenHandle, [MarshalAs(UnmanagedType.Bool)] bool DisableAllPrivileges,
+        ref TOKEN_PRIVILEGES NewState, uint BufferLength, IntPtr PreviousState, IntPtr ReturnLength);
+
+    private static void EnableSystemEnvironmentPrivilege()
+    {
+        IntPtr token;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out token))
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "OpenProcessToken failed");
+        }
+        try
+        {
+            LUID luid;
+            if (!LookupPrivilegeValueW(null, "SeSystemEnvironmentPrivilege", out luid))
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "LookupPrivilegeValueW(SeSystemEnvironmentPrivilege) failed");
+            }
+            TOKEN_PRIVILEGES privileges = new TOKEN_PRIVILEGES();
+            privileges.PrivilegeCount = 1;
+            privileges.Luid = luid;
+            privileges.Attributes = SE_PRIVILEGE_ENABLED;
+            if (!AdjustTokenPrivileges(token, false, ref privileges, 0, IntPtr.Zero, IntPtr.Zero))
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "AdjustTokenPrivileges failed");
+            }
+            int error = Marshal.GetLastWin32Error();
+            if (error == ERROR_NOT_ALL_ASSIGNED)
+            {
+                throw new Win32Exception(error, "SeSystemEnvironmentPrivilege is not held by this process; run elevated as Administrator");
+            }
+        }
+        finally
+        {
+            CloseHandle(token);
+        }
+    }
+
+    public static CcaiFirmwareVariable GetVariable(string name, string guid)
+    {
+        EnableSystemEnvironmentPrivilege();
+        uint size = 1024;
+        while (true)
+        {
+            byte[] buffer = new byte[size];
+            uint attributes;
+            uint length = GetFirmwareEnvironmentVariableExW(name, guid, buffer, size, out attributes);
+            if (length != 0)
+            {
+                Array.Resize(ref buffer, (int)length);
+                CcaiFirmwareVariable variable = new CcaiFirmwareVariable();
+                variable.Attributes = attributes;
+                variable.Value = buffer;
+                return variable;
+            }
+            int error = Marshal.GetLastWin32Error();
+            if (error == ERROR_INSUFFICIENT_BUFFER && size < MAX_VALUE_SIZE)
+            {
+                size = size * 2;
+                continue;
+            }
+            if (error == ERROR_ENVVAR_NOT_FOUND)
+            {
+                throw new Win32Exception(error, "firmware variable not found: " + name + " " + guid);
+            }
+            throw new Win32Exception(error, "GetFirmwareEnvironmentVariableExW failed for " + name + " " + guid);
+        }
+    }
+
+    public static void SetVariable(string name, string guid, byte[] value, uint attributes)
+    {
+        if (value == null || value.Length == 0)
+        {
+            throw new ArgumentException("an empty value would delete the variable; use DeleteVariable");
+        }
+        EnableSystemEnvironmentPrivilege();
+        if (!SetFirmwareEnvironmentVariableExW(name, guid, value, (uint)value.Length, attributes))
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "SetFirmwareEnvironmentVariableExW failed for " + name + " " + guid);
+        }
+    }
+
+    public static void DeleteVariable(string name, string guid)
+    {
+        EnableSystemEnvironmentPrivilege();
+        if (!SetFirmwareEnvironmentVariableExW(name, guid, null, 0, 0))
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (error == ERROR_ENVVAR_NOT_FOUND)
+            {
+                throw new Win32Exception(error, "firmware variable not found: " + name + " " + guid);
+            }
+            throw new Win32Exception(error, "SetFirmwareEnvironmentVariableExW (delete) failed for " + name + " " + guid);
+        }
+    }
+}
+"""
+
+
+def _build_windows_firmware_script(*, operation: str) -> str:
+    """
+        Build the PowerShell script that compiles the firmware-variable
+        wrapper with ``Add-Type`` and runs one operation on it.  A failure
+        is written to stderr and ends the script with exit status 1.
+
+        :param operation: PowerShell statements that use
+                          ``[CcaiUefiFirmware]``.  Every caller-supplied
+                          string in it must already be escaped for a
+                          single-quoted literal.
+
+        :returns: The script text.
+    """
+    lines = [
+        "$ErrorActionPreference = 'Stop'",
+        "try {",
+        "Add-Type -TypeDefinition @'",
+        _WINDOWS_FIRMWARE_WRAPPER_CSHARP.strip("\n"),
+        "'@",
+        operation,
+        "} catch {",
+        "    [Console]::Error.WriteLine($_.Exception.Message)",
+        "    exit 1",
+        "}",
+    ]
+    rtnval = "\n".join(lines)
+    return rtnval
+
+
+def _windows_guid_literal(*, namespace: str) -> str:
+    """
+        The ``lpGuid`` form the firmware functions require:
+        ``{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}``.
+    """
+    rtnval = "{" + namespace + "}"
     return rtnval
 
 
@@ -560,6 +863,7 @@ class UefiVariableManager(BaseFeatureManager):
                 value=value,
                 namespace=normalised,
                 attributes=effective_attrs,
+                variable_exists=existing is not None,
             )
         elif self._host_os == HOST_OS_DARWIN:
             rtnval = self._dispatch_darwin_set_variable(
@@ -721,67 +1025,81 @@ class UefiVariableManager(BaseFeatureManager):
         value: bytes,
         namespace: str,
         attributes: int,
+        variable_exists: bool = True,
     ) -> UefiVariableActionResult:
-        ns_name = "{}-{}".format(namespace, name)
-        efivars_path = "{}/{}-{}".format(
-            self._typed_config.efivars_dir, name, namespace,
-        )
+        """
+            Write a variable with ``efivar -n <guid>-<name> -w -A <attrs>
+            -f <file>`` from a private staged file (MYT-193).
+
+            :param name: Variable name.
+            :param value: Raw value bytes.
+            :param namespace: GUID-form namespace.
+            :param attributes: Attribute bitmap to write with.
+            :param variable_exists: Whether the probe found the variable.
+                                    A new variable has no efivarfs file
+                                    yet, so there is no immutable flag to
+                                    clear or restore.
+
+            :returns: The :class:`UefiVariableActionResult`.
+        """
+        efivars_path = self._efivars_file_path(name=name, namespace=namespace)
         chattr_clear = [
             self._typed_config.chattr_path, "-i", efivars_path,
         ]
         chattr_set = [
             self._typed_config.chattr_path, "+i", efivars_path,
         ]
-        # ``efivar -w`` reads bytes from a file path; the runner's
-        # ``stdin`` argument is the closest portable channel to ferry
-        # the bytes through, so we use ``--stdin`` here and let the
-        # runner write the bytes to a temporary file behind the
-        # scenes.  When that is not available (older runners), the
-        # caller can pass a path themselves via the helper aspect.
-        write_command = [
-            self._typed_config.efivar_path,
-            "-n", ns_name,
-            "-w",
-            "-a", str(attributes),
-        ]
-
-        # Step 1: clear immutable.
-        clear_result = self._dispatch(
-            command=chattr_clear,
-            detail="clear immutable",
-            operation="set_variable_chattr_clear",
-            name=name,
-            namespace=namespace,
-            host_os=self._host_os,
+        write_command = self._build_linux_write_command(
+            name=name, namespace=namespace, attributes=attributes,
         )
-        if clear_result.status not in (
-            self.status_class.SUCCESS,
-            self.status_class.DRY_RUN,
-        ):
-            # Some kernels do not require the chattr dance; surface a
-            # warning by continuing only when stderr indicates the
-            # immutable bit was already clear.
-            stderr_text = (clear_result.stderr or "").lower()
-            if "operation not supported" not in stderr_text:
-                clear_result.detail = "chattr -i preparatory step failed"
-                return clear_result
 
-        # Step 2: efivar -w (with bytes piped through stdin).
-        hex_payload = value.hex()
+        # Step 1: clear immutable (only an existing variable has a file).
+        immutable_cleared = False
+        if variable_exists:
+            clear_result = self._dispatch(
+                command=chattr_clear,
+                detail="clear immutable",
+                operation="set_variable_chattr_clear",
+                name=name,
+                namespace=namespace,
+                host_os=self._host_os,
+            )
+            immutable_cleared = clear_result.status == self.status_class.SUCCESS
+            if clear_result.status not in (
+                self.status_class.SUCCESS,
+                self.status_class.DRY_RUN,
+            ):
+                # Some kernels do not require the chattr dance; surface a
+                # warning by continuing only when stderr indicates the
+                # immutable bit was already clear.
+                stderr_text = (clear_result.stderr or "").lower()
+                if "operation not supported" not in stderr_text:
+                    clear_result.detail = "chattr -i preparatory step failed"
+                    return clear_result
+
+        # Step 2: efivar -w from the staged file (value as base64 on stdin).
         write_result = self._dispatch(
             command=write_command,
             detail=name,
-            stdin=hex_payload,
+            stdin=base64.b64encode(value).decode("ascii"),
             operation="set_variable",
             name=name,
             namespace=namespace,
             host_os=self._host_os,
         )
 
-        if write_result.status == self.status_class.SUCCESS:
-            # Step 3: re-set immutable.  Failure here does not undo the
-            # successful write; surface a non-fatal note in the detail.
-            reset_result = self._dispatch(
+        # Step 3: put the immutable flag back after the write whatever its
+        # outcome when step 1 removed it; a failed write keeps its own
+        # failure as the reported outcome (MYT-193).  A new variable is
+        # left as the kernel created it.
+        restore_needed = False
+        if write_result.status == self.status_class.SUCCESS and variable_exists:
+            restore_needed = True
+        elif write_result.status == self.status_class.FAILED and immutable_cleared:
+            restore_needed = True
+
+        if restore_needed:
+            restore_result = self._dispatch(
                 command=chattr_set,
                 detail="restore immutable",
                 operation="set_variable_chattr_set",
@@ -789,7 +1107,7 @@ class UefiVariableManager(BaseFeatureManager):
                 namespace=namespace,
                 host_os=self._host_os,
             )
-            if reset_result.status != self.status_class.SUCCESS:
+            if restore_result.status != self.status_class.SUCCESS:
                 write_result.detail = (
                     "{}; chattr +i restore step did not succeed".format(
                         write_result.detail or name,
@@ -798,22 +1116,66 @@ class UefiVariableManager(BaseFeatureManager):
 
         return write_result
 
+    def _efivars_file_path(self, *, name: str, namespace: str) -> str:
+        """
+            The efivarfs file of a variable: ``<efivars_dir>/<name>-<guid>``.
+        """
+        rtnval = "{}/{}-{}".format(
+            self._typed_config.efivars_dir, name, namespace,
+        )
+        return rtnval
+
+    def _build_linux_write_command(
+        self,
+        *,
+        name: str,
+        namespace: str,
+        attributes: int,
+    ) -> list[str]:
+        """
+            Build the Linux argv that stages the base64 value from stdin in
+            a private temp file and runs ``efivar -n <guid>-<name> -w -A
+            <attributes> -f <file>`` on it (MYT-193).
+
+            :param name: Variable name.
+            :param namespace: GUID-form namespace.
+            :param attributes: Attribute bitmap (decimal on argv).
+
+            :returns: The argv list.
+        """
+        ns_name = "{}-{}".format(namespace, name)
+        rtnval = [
+            self._typed_config.sh_path,
+            "-c",
+            _SH_EFIVAR_WRITE_STAGED_FILE,
+            self._typed_config.sh_path,
+            self._typed_config.efivar_path,
+            ns_name,
+            str(int(attributes)),
+            self._typed_config.base64_path,
+        ]
+        return rtnval
+
     def _dispatch_linux_delete_variable(
         self,
         *,
         name: str,
         namespace: str,
     ) -> UefiVariableActionResult:
-        ns_name = "{}-{}".format(namespace, name)
-        efivars_path = "{}/{}-{}".format(
-            self._typed_config.efivars_dir, name, namespace,
-        )
+        efivars_path = self._efivars_file_path(name=name, namespace=namespace)
         chattr_clear = [
             self._typed_config.chattr_path, "-i", efivars_path,
         ]
-        delete_command = [
-            self._typed_config.efivar_path, "-n", ns_name, "-D",
+        chattr_set = [
+            self._typed_config.chattr_path, "+i", efivars_path,
         ]
+        # MYT-193: efivar has no delete option ('-D' is --dmpstore).  A
+        # variable is deleted by removing its efivarfs file once its
+        # immutable flag is cleared (kernel efivarfs documentation:
+        # "Variables can be created, deleted and modified with the
+        # efivarfs filesystem"; non-standard variables are immutable files
+        # and "chattr -i" allows the removal).
+        delete_command = [self._typed_config.rm_path, efivars_path]
 
         clear_result = self._dispatch(
             command=chattr_clear,
@@ -823,6 +1185,7 @@ class UefiVariableManager(BaseFeatureManager):
             namespace=namespace,
             host_os=self._host_os,
         )
+        immutable_cleared = clear_result.status == self.status_class.SUCCESS
         if clear_result.status not in (
             self.status_class.SUCCESS,
             self.status_class.DRY_RUN,
@@ -840,6 +1203,26 @@ class UefiVariableManager(BaseFeatureManager):
             namespace=namespace,
             host_os=self._host_os,
         )
+
+        if rtnval.status == self.status_class.FAILED and immutable_cleared:
+            # MYT-193: the variable is still there, and 'chattr -i' above
+            # removed its immutable flag.  Put the flag back so a failed
+            # delete does not leave the variable unprotected; the delete's
+            # own failure stays the reported outcome.
+            restore_result = self._dispatch(
+                command=chattr_set,
+                detail="restore immutable",
+                operation="delete_variable_chattr_set",
+                name=name,
+                namespace=namespace,
+                host_os=self._host_os,
+            )
+            if restore_result.status != self.status_class.SUCCESS:
+                rtnval.detail = (
+                    "{}; chattr +i restore step did not succeed".format(
+                        rtnval.detail or name,
+                    )
+                )
         return rtnval
 
     # ------------------------------------------------------------------
@@ -940,13 +1323,7 @@ class UefiVariableManager(BaseFeatureManager):
         name: str,
         namespace: str,
     ) -> UefiVariable:
-        ps_command = "[UEFI]::GetVariable('{}', '{}')".format(namespace, name)
-        command = [
-            self._typed_config.powershell_path,
-            "-NoProfile",
-            "-Command",
-            ps_command,
-        ]
+        command = self._build_windows_get_command(name=name, namespace=namespace)
         run_result = self._runner.run(list(command), elevated=False)
         if run_result.exit_code != 0:
             stderr_text = (run_result.stderr or "").lower()
@@ -963,31 +1340,26 @@ class UefiVariableManager(BaseFeatureManager):
                 stderr=run_result.stderr,
             )
 
-        rtnval = self._parse_powershell_uefi_variable(
+        rtnval = self._parse_windows_firmware_variable(
             text=run_result.stdout or "",
             name=name,
             namespace=namespace,
+            command=command,
         )
         return rtnval
 
     def _dispatch_windows_list_variables(self) -> list[UefiVariableInfo]:
-        ps_command = "[UEFI]::EnumerateVariables() | ConvertTo-Json"
-        command = [
-            self._typed_config.powershell_path,
-            "-NoProfile",
-            "-Command",
-            ps_command,
-        ]
-        run_result = self._runner.run(list(command), elevated=False)
-        if run_result.exit_code != 0:
-            raise UefiVariableQueryError(
-                command=command,
-                exit_code=run_result.exit_code,
-                stderr=run_result.stderr,
-            )
-
-        rtnval = self._parse_powershell_uefi_listing(text=run_result.stdout or "")
-        return rtnval
+        # MYT-642: GetFirmwareEnvironmentVariableEx reads one named
+        # variable; Windows documents no API that enumerates firmware
+        # variables, so there is nothing to call (the former
+        # '[UEFI]::EnumerateVariables()' named a type nothing loads).
+        err_msg = (
+            "list_variables is not supported on Windows: the documented "
+            "firmware-variable API (GetFirmwareEnvironmentVariableEx) reads "
+            "a variable by name and namespace and cannot enumerate them; "
+            "use get_variable with a known name"
+        )
+        raise UefiVariableQueryError(message=err_msg)
 
     def _dispatch_windows_set_variable(
         self,
@@ -997,22 +1369,9 @@ class UefiVariableManager(BaseFeatureManager):
         namespace: str,
         attributes: int,
     ) -> UefiVariableActionResult:
-        byte_array_literal = ",".join(str(b) for b in value)
-        ps_command = (
-            "[UEFI]::SetVariable('{ns}', '{nm}', "
-            "[byte[]]@({bytes}), {attrs})"
-        ).format(
-            ns=namespace,
-            nm=name,
-            bytes=byte_array_literal,
-            attrs=attributes,
+        command = self._build_windows_set_command(
+            name=name, value=value, namespace=namespace, attributes=attributes,
         )
-        command = [
-            self._typed_config.powershell_path,
-            "-NoProfile",
-            "-Command",
-            ps_command,
-        ]
         rtnval = self._dispatch(
             command=command,
             detail=name,
@@ -1029,13 +1388,7 @@ class UefiVariableManager(BaseFeatureManager):
         name: str,
         namespace: str,
     ) -> UefiVariableActionResult:
-        ps_command = "[UEFI]::DeleteVariable('{}', '{}')".format(namespace, name)
-        command = [
-            self._typed_config.powershell_path,
-            "-NoProfile",
-            "-Command",
-            ps_command,
-        ]
+        command = self._build_windows_delete_command(name=name, namespace=namespace)
         rtnval = self._dispatch(
             command=command,
             detail=name,
@@ -1044,6 +1397,70 @@ class UefiVariableManager(BaseFeatureManager):
             namespace=namespace,
             host_os=self._host_os,
         )
+        return rtnval
+
+    def _build_windows_command(self, *, operation: str) -> list[str]:
+        """
+            Build the PowerShell argv for one wrapper operation.  The script
+            goes through ``-EncodedCommand`` (base64 of the UTF-16LE text),
+            so the C# source's quotes need no command-line escaping on any
+            runner.
+
+            :param operation: PowerShell statements using
+                              ``[CcaiUefiFirmware]``.
+
+            :returns: The argv list.
+        """
+        script = _build_windows_firmware_script(operation=operation)
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        rtnval = [
+            self._typed_config.powershell_path,
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            encoded,
+        ]
+        return rtnval
+
+    def _build_windows_get_command(self, *, name: str, namespace: str) -> list[str]:
+        operation = (
+            "$variable = [CcaiUefiFirmware]::GetVariable('{nm}', '{ns}')\n"
+            "[pscustomobject]@{{ Attributes = [uint32]$variable.Attributes; "
+            "Value = [System.Convert]::ToBase64String($variable.Value) }} "
+            "| ConvertTo-Json -Compress"
+        ).format(
+            nm=_ps_escape_single_quoted(value=name),
+            ns=_ps_escape_single_quoted(value=_windows_guid_literal(namespace=namespace)),
+        )
+        rtnval = self._build_windows_command(operation=operation)
+        return rtnval
+
+    def _build_windows_set_command(
+        self,
+        *,
+        name: str,
+        value: bytes,
+        namespace: str,
+        attributes: int,
+    ) -> list[str]:
+        operation = (
+            "[CcaiUefiFirmware]::SetVariable('{nm}', '{ns}', "
+            "[System.Convert]::FromBase64String('{value}'), [uint32]{attrs})"
+        ).format(
+            nm=_ps_escape_single_quoted(value=name),
+            ns=_ps_escape_single_quoted(value=_windows_guid_literal(namespace=namespace)),
+            value=base64.b64encode(value).decode("ascii"),
+            attrs=int(attributes),
+        )
+        rtnval = self._build_windows_command(operation=operation)
+        return rtnval
+
+    def _build_windows_delete_command(self, *, name: str, namespace: str) -> list[str]:
+        operation = "[CcaiUefiFirmware]::DeleteVariable('{nm}', '{ns}')".format(
+            nm=_ps_escape_single_quoted(value=name),
+            ns=_ps_escape_single_quoted(value=_windows_guid_literal(namespace=namespace)),
+        )
+        rtnval = self._build_windows_command(operation=operation)
         return rtnval
 
     # ------------------------------------------------------------------
@@ -1102,32 +1519,19 @@ class UefiVariableManager(BaseFeatureManager):
             attrs_resolved = attributes
 
         if self._host_os == HOST_OS_LINUX:
-            ns_name = "{}-{}".format(namespace, name)
-            rtnval = [
-                self._typed_config.efivar_path,
-                "-n", ns_name,
-                "-w",
-                "-a", str(attrs_resolved),
-            ]
+            rtnval = self._build_linux_write_command(
+                name=name, namespace=namespace, attributes=attrs_resolved,
+            )
         elif self._host_os == HOST_OS_DARWIN:
             argument = "{}:{}={}".format(
                 namespace, name, self._encode_nvram_value(value=value),
             )
             rtnval = [self._typed_config.nvram_path, argument]
         elif self._host_os == HOST_OS_WINDOWS:
-            byte_array = ",".join(str(b) for b in value)
-            ps_command = (
-                "[UEFI]::SetVariable('{ns}', '{nm}', "
-                "[byte[]]@({bytes}), {attrs})"
-            ).format(
-                ns=namespace, nm=name, bytes=byte_array, attrs=attrs_resolved,
+            rtnval = self._build_windows_set_command(
+                name=name, value=value, namespace=namespace,
+                attributes=attrs_resolved,
             )
-            rtnval = [
-                self._typed_config.powershell_path,
-                "-NoProfile",
-                "-Command",
-                ps_command,
-            ]
         else:
             rtnval = None
         return rtnval
@@ -1139,25 +1543,17 @@ class UefiVariableManager(BaseFeatureManager):
         namespace: str,
     ) -> Optional[list[str]]:
         if self._host_os == HOST_OS_LINUX:
-            ns_name = "{}-{}".format(namespace, name)
             rtnval = [
-                self._typed_config.efivar_path,
-                "-n", ns_name,
-                "-D",
+                self._typed_config.rm_path,
+                self._efivars_file_path(name=name, namespace=namespace),
             ]
         elif self._host_os == HOST_OS_DARWIN:
             argument = "{}:{}".format(namespace, name)
             rtnval = [self._typed_config.nvram_path, "-d", argument]
         elif self._host_os == HOST_OS_WINDOWS:
-            ps_command = "[UEFI]::DeleteVariable('{}', '{}')".format(
-                namespace, name,
+            rtnval = self._build_windows_delete_command(
+                name=name, namespace=namespace,
             )
-            rtnval = [
-                self._typed_config.powershell_path,
-                "-NoProfile",
-                "-Command",
-                ps_command,
-            ]
         else:
             rtnval = None
         return rtnval
@@ -1393,50 +1789,51 @@ class UefiVariableManager(BaseFeatureManager):
             rtnval.append(entry)
         return rtnval
 
-    def _parse_powershell_uefi_variable(
+    def _parse_windows_firmware_variable(
         self,
         *,
         text: str,
         name: str,
         namespace: str,
+        command: list[str],
     ) -> UefiVariable:
-        # The PowerShell ``[UEFI]::GetVariable`` cmdlet emits a byte
-        # array; ``ConvertTo-Json`` is not always involved here so we
-        # accept a flexible "comma-, space-, or whitespace-separated
-        # decimal byte" form alongside a JSON array form.
-        value_bytes: list[int] = []
-        attributes: Optional[int] = None
-        capture_started = False
+        """
+            Parse the wrapper's ``get`` output: one compressed JSON object
+            ``{"Attributes": <int>, "Value": "<base64>"}``.
 
+            :raises UefiVariableQueryError: When no such object is found.
+        """
+        record = None
         for raw_line in text.splitlines():
-            stripped = raw_line.strip().rstrip(",")
-            if len(stripped) == 0:
+            stripped = raw_line.strip()
+            if not stripped.startswith("{"):
                 continue
-
-            if "attributes" in stripped.lower() and ":" in stripped:
-                _, _, value = stripped.partition(":")
-                value_clean = value.strip().strip(",").strip()
-                try:
-                    attributes = int(value_clean)
-                except ValueError:
-                    attributes = None
+            try:
+                candidate = json.loads(stripped)
+            except ValueError:
                 continue
+            if isinstance(candidate, dict) and "Value" in candidate:
+                record = candidate
 
-            tokens = stripped.replace("[", " ").replace("]", " ").replace(",", " ").split()
-            for token in tokens:
-                if not token.isdigit():
-                    continue
-                byte_value = int(token)
-                if 0 <= byte_value <= 255:
-                    value_bytes.append(byte_value)
-                    capture_started = True
+        if record is None:
+            raise UefiVariableQueryError(
+                command=command,
+                stderr=None,
+                message="unrecognised firmware-variable output: {!r}".format(text[:200]),
+            )
 
-        # Some terse outputs wrap each byte on its own line and never
-        # capture; we conservatively keep what we got.
-        if not capture_started:
-            value = b""
-        else:
-            value = bytes(value_bytes)
+        try:
+            value = base64.b64decode(record.get("Value") or "")
+        except (binascii.Error, ValueError) as decode_err:
+            raise UefiVariableQueryError(
+                command=command,
+                message="firmware-variable value is not base64: {}".format(decode_err),
+            ) from decode_err
+
+        attributes_raw = record.get("Attributes")
+        attributes: Optional[int] = None
+        if isinstance(attributes_raw, int):
+            attributes = attributes_raw
 
         rtnval = UefiVariable(
             name=name,
@@ -1445,61 +1842,4 @@ class UefiVariableManager(BaseFeatureManager):
             attributes=attributes,
             value_hex=value.hex(),
         )
-        return rtnval
-
-    def _parse_powershell_uefi_listing(
-        self,
-        *,
-        text: str,
-    ) -> list[UefiVariableInfo]:
-        rtnval: list[UefiVariableInfo] = []
-
-        # Best-effort line-based parser for the JSON array form.  We do
-        # not pull in ``json`` because the cmdlet output is not
-        # guaranteed to be a single tidy document on every Windows
-        # locale; this approach picks out the per-record fields by name.
-        current_namespace: Optional[str] = None
-        current_name: Optional[str] = None
-        current_attributes: Optional[int] = None
-
-        def flush() -> None:
-            if current_namespace is not None and current_name is not None:
-                rtnval.append(UefiVariableInfo(
-                    name=current_name,
-                    namespace=current_namespace,
-                    value=None,
-                    attributes=current_attributes,
-                    value_hex=None,
-                ))
-            return
-
-        for raw_line in text.splitlines():
-            stripped = raw_line.strip().rstrip(",")
-            if stripped in ("{", "},", "}"):
-                if stripped in ("},", "}"):
-                    flush()
-                    current_namespace = None
-                    current_name = None
-                    current_attributes = None
-                continue
-
-            if ":" not in stripped:
-                continue
-
-            key, _, value_text = stripped.partition(":")
-            key_stripped = key.strip().strip('"').lower()
-            value_clean = value_text.strip().strip(",").strip().strip('"')
-
-            if key_stripped == "namespace":
-                current_namespace = value_clean
-            elif key_stripped == "name":
-                current_name = value_clean
-            elif key_stripped == "attributes":
-                try:
-                    current_attributes = int(value_clean)
-                except ValueError:
-                    current_attributes = None
-
-        # Flush a trailing record.
-        flush()
         return rtnval

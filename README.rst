@@ -4,7 +4,7 @@ Code Craft AI Sysman UEFI
 
 The ``codecraftai-sysman-uefi`` package is the firmware-management tier of the ``codecraftai-sysman-*`` suite. It manages the UEFI firmware on the host the package runs on — boot entries and boot order, Secure Boot state and MOK enrollment, raw EFI NVRAM variables, UEFI capsule firmware updates, and the EFI System Partition — exposed through the same ``ICommandRunner`` / ``IFileOperator`` interfaces and ``Aspects``-style behaviour parameters used elsewhere in the suite.
 
-Unlike the per-OS ``codecraftai-sysman-*`` packages, each manager in this package detects the running host OS at construction time and internally dispatches every verb to a host-OS-specific command builder (``efibootmgr`` / ``mokutil`` / ``efivar`` / ``fwupdmgr`` on Linux, ``bless`` / ``nvram`` / ``bputil`` / ``diskutil`` on macOS, ``bcdedit`` / PowerShell ``Uefi`` module / ``PSWindowsUpdate`` / ``mountvol`` on Windows).
+Unlike the per-OS ``codecraftai-sysman-*`` packages, each manager in this package detects the running host OS at construction time and internally dispatches every verb to a host-OS-specific command builder (``efibootmgr`` / ``mokutil`` / ``efivar`` / ``fwupdmgr`` on Linux, ``bless`` / ``nvram`` / ``bputil`` / ``diskutil`` on macOS, ``bcdedit`` / an ``Add-Type`` P/Invoke wrapper of ``Get``/``SetFirmwareEnvironmentVariableExW`` / ``PSWindowsUpdate`` / ``mountvol`` on Windows).
 
 Status
 ======

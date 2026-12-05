@@ -871,3 +871,131 @@ def test_parse_bcdedit_enum_firmware_extracts_guids_and_displayorder():
         "{12345678-1234-1234-1234-123456789abc}" in ids, True,
     )
     return
+
+
+# ----------------------------------------------------------------------
+# Entry identifiers are compared in normalised form (MYT-486)
+# ----------------------------------------------------------------------
+
+
+_EFIBOOTMGR_HEX_ID_OUTPUT = (
+    "BootNext: 001A\n"
+    "BootCurrent: 0000\n"
+    "Timeout: 0 seconds\n"
+    "BootOrder: 001A,0000\n"
+    "Boot0000* ubuntu\tHD(1,GPT,...)/File(\\EFI\\ubuntu\\shimx64.efi)\n"
+    "Boot001A* fedora\tHD(1,GPT,...)/File(\\EFI\\fedora\\shimx64.efi)\n"
+)
+
+
+def test_get_boot_entry_linux_matches_upper_case_hex_id():
+    """
+        ``get_boot_entry`` finds ``Boot001A`` when the caller writes the
+        identifier the way ``efibootmgr`` prints it (upper-case hex).
+    """
+    runner = _MockCommandRunner()
+    runner.results[("efibootmgr", "-v")] = _ok(stdout=_EFIBOOTMGR_HEX_ID_OUTPUT)
+    config = UefiBootManagerConfig(override_host_os="Linux")
+    manager = UefiBootManager(runner=runner, config=config)
+
+    info = manager.get_boot_entry(entry_id="001A")
+    testbase.assert_equal(info.entry_id, "001a")
+    testbase.assert_equal(info.label, "fedora")
+    return
+
+
+def test_delete_boot_entry_linux_matches_upper_case_hex_id():
+    """
+        ``delete_boot_entry("001A")`` deletes the entry instead of
+        reporting ``SKIPPED`` ("entry does not exist").
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("efibootmgr", "-v")] = _ok(stdout=_EFIBOOTMGR_HEX_ID_OUTPUT)
+    config = UefiBootManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiBootManager(runner=runner, config=config)
+
+    result = manager.delete_boot_entry(entry_id="001A")
+    testbase.assert_equal(result.status, UefiBootActionStatus.SUCCESS)
+    delete_calls = [c for c in runner.calls if c["args"][:2] == ["efibootmgr", "-b"]]
+    testbase.assert_equal(len(delete_calls), 1)
+    testbase.assert_equal(
+        delete_calls[0]["args"], ["efibootmgr", "-b", "001a", "-B"],
+    )
+    return
+
+
+def test_delete_boot_entry_linux_accepts_boot_prefix():
+    """
+        ``delete_boot_entry("Boot001A")`` names the same entry: the
+        ``Boot`` prefix is removed before the comparison and before the
+        identifier is handed to ``efibootmgr -b``.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("efibootmgr", "-v")] = _ok(stdout=_EFIBOOTMGR_HEX_ID_OUTPUT)
+    config = UefiBootManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiBootManager(runner=runner, config=config)
+
+    result = manager.delete_boot_entry(entry_id="Boot001A")
+    testbase.assert_equal(result.status, UefiBootActionStatus.SUCCESS)
+    delete_calls = [c for c in runner.calls if c["args"][:2] == ["efibootmgr", "-b"]]
+    testbase.assert_equal(len(delete_calls), 1)
+    testbase.assert_equal(
+        delete_calls[0]["args"], ["efibootmgr", "-b", "001a", "-B"],
+    )
+    return
+
+
+def test_set_boot_order_skipped_when_order_matches_in_upper_case():
+    """
+        ``set_boot_order`` recognises an already-matching order when the
+        caller writes the identifiers in upper-case hex.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("efibootmgr",)] = _ok(stdout=_EFIBOOTMGR_HEX_ID_OUTPUT)
+    config = UefiBootManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiBootManager(runner=runner, config=config)
+
+    result = manager.set_boot_order(order=["001A", "0000"])
+    testbase.assert_equal(result.status, UefiBootActionStatus.SKIPPED)
+    write_calls = [c for c in runner.calls if c["args"][:2] == ["efibootmgr", "-o"]]
+    testbase.assert_equal(write_calls, [])
+    return
+
+
+def test_set_boot_next_skipped_when_boot_next_matches_in_upper_case():
+    """
+        ``set_boot_next`` recognises an already-set ``BootNext`` when
+        the caller writes the identifier in upper-case hex.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("efibootmgr",)] = _ok(stdout=_EFIBOOTMGR_HEX_ID_OUTPUT)
+    config = UefiBootManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiBootManager(runner=runner, config=config)
+
+    result = manager.set_boot_next(entry_id="001A")
+    testbase.assert_equal(result.status, UefiBootActionStatus.SKIPPED)
+    write_calls = [c for c in runner.calls if c["args"][:2] == ["efibootmgr", "-n"]]
+    testbase.assert_equal(write_calls, [])
+    return
+
+
+def test_delete_boot_entry_windows_matches_upper_case_guid():
+    """
+        Windows ``delete_boot_entry`` finds the entry when the caller
+        writes the GUID in upper case; ``bcdedit`` receives the
+        identifier as the caller wrote it.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("bcdedit", "/enum", "firmware")] = _ok(
+        stdout=_BCDEDIT_FIRMWARE_OUTPUT,
+    )
+    config = UefiBootManagerConfig(override_host_os="Windows", elevated=True)
+    manager = UefiBootManager(runner=runner, config=config)
+
+    target = "{12345678-1234-1234-1234-123456789ABC}"
+    result = manager.delete_boot_entry(entry_id=target)
+    testbase.assert_equal(result.status, UefiBootActionStatus.SUCCESS)
+    delete_calls = [c for c in runner.calls if c["args"][:2] == ["bcdedit", "/delete"]]
+    testbase.assert_equal(len(delete_calls), 1)
+    testbase.assert_equal(delete_calls[0]["args"], ["bcdedit", "/delete", target])
+    return

@@ -214,7 +214,7 @@ single host-OS dispatch path.
 | Verb | Command |
 |---|---|
 | `list_available_updates` | `fwupdmgr get-updates --json` |
-| `apply_update` | `fwupdmgr update --no-reboot-check <update_id>` |
+| `apply_update` | `fwupdmgr update --no-reboot-check -y <device_id of update_id>` |
 | `apply_capsule_file` | `fwupdmgr install --allow-reinstall --no-reboot-check <capsule_path>` |
 | `list_devices` | `fwupdmgr get-devices --json` |
 | `get_update_status` | `fwupdmgr get-history --json` |
@@ -344,7 +344,7 @@ blocked") are surfaced as `UefiCapsuleUpdateActionResult` with `status=FAILED`.
 **Validates: Requirements 1.5**
 
 ### Property 6: Apply Update — Linux Command
-*For any* `apply_update(update_id)` on Linux, the system constructs `fwupdmgr update --no-reboot-check <update_id>`.
+*For any* `apply_update(update_id)` on Linux, the system constructs `fwupdmgr update --no-reboot-check -y <device_id>` for the device of the pending update `update_id`.
 **Validates: Requirements 2.1**
 
 ### Property 7: Apply Update — Darwin Delegation
