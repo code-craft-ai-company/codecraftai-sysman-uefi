@@ -73,13 +73,20 @@ tests at
 - [x] 16. Implement `read_esp_file(path)` with mount precondition;
   reads go through base64 (``sh -c '"$1" < "$2"' sh base64 <path>`` on
   Linux/macOS, ``ToBase64String(ReadAllBytes(...))`` on Windows) so
-  binary files come back byte for byte (D38 / MYT-194).
+  binary files come back byte for byte (D38 / MYT-194).  W11: a
+  ``file_operator`` implementing ``IBinaryFileOperator`` is used first
+  (``read_bytes``), then a runner declaring ``binary_stdin`` (``cat`` /
+  raw stdout with ``capture_bytes=True``); base64 is the fallback.
 
 - [x] 17. Implement `write_esp_file(path, content)` — mount
   precondition; byte-match idempotency (the probe reads through the
   same base64 channel); ICommandRunner-driven writes through one base64
   channel for all content, text or binary (``base64 --decode`` through
   ``sh`` on Linux/macOS, ``WriteAllBytes`` on Windows; D38 / MYT-194).
+  W11: ``IBinaryFileOperator.write_bytes`` when such a file operator is
+  given, else raw bytes on stdin for a runner declaring ``binary_stdin``;
+  base64 stays the fallback.  The probe and dry-run follow the same
+  channel.
   *Drift from contract:* the contract specifies
   `IFileOperator.write_bytes` delegation; this implementation routes
   every file-I/O verb through the same `ICommandRunner` to match the

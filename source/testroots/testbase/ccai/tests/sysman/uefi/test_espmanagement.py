@@ -19,7 +19,7 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
-from ccai.interfaces.icommandrunner import RunResult
+from ccai.interfaces.icommandrunner import RunResult, RunnerCapabilities
 
 from ccai.sysman.uefi.espmanagement import (
     UefiEspActionStatus,
@@ -1616,4 +1616,536 @@ def test_write_esp_file_dry_run_records_base64_command_for_non_utf8_content():
     testbase.assert_equal(result.status, UefiEspActionStatus.DRY_RUN)
     testbase.assert_equal(result.command, _SH_DECODE_ARGV)
     testbase.assert_equal(runner.calls, [])
+    return
+
+
+# ----------------------------------------------------------------------
+# W11 / MYT-194: binary channels (IBinaryFileOperator, binary_stdin)
+# ----------------------------------------------------------------------
+
+
+@dataclass
+class _BinaryMockCommandRunner(_MockCommandRunner):
+    """
+        A mock runner that declares ``binary_stdin`` (or, with
+        ``declare_binary_stdin=False``, declares capabilities without it)
+        and accepts the ``capture_bytes`` keyword.
+    """
+    declare_binary_stdin: bool = True
+
+    @property
+    def capabilities(self) -> RunnerCapabilities:
+        rtnval = RunnerCapabilities(binary_stdin=self.declare_binary_stdin)
+        return rtnval
+
+    def run(
+        self,
+        args: list,
+        *,
+        elevated: bool = False,
+        cwd: Optional[str] = None,
+        env: Optional[dict] = None,
+        stdin=None,
+        timeout: Optional[float] = None,
+        on_output: Optional[Callable[[str], None]] = None,
+        on_error: Optional[Callable[[str], None]] = None,
+        capture_output: bool = True,
+        capture_bytes: bool = False,
+    ) -> RunResult:
+        rtnval = super().run(
+            args,
+            elevated=elevated,
+            cwd=cwd,
+            env=env,
+            stdin=stdin,
+            timeout=timeout,
+            on_output=on_output,
+            on_error=on_error,
+            capture_output=capture_output,
+        )
+        self.calls[-1]["capture_bytes"] = capture_bytes
+        return rtnval
+
+
+@dataclass
+class _MockBinaryFileOperator:
+    """
+        A file operator that implements ``IBinaryFileOperator``.
+    """
+    files: dict = field(default_factory=dict)
+    calls: list = field(default_factory=list)
+    write_error: Optional[Exception] = None
+    read_error: Optional[Exception] = None
+
+    def write_bytes(self, path: str, content: bytes, elevated: bool = False) -> None:
+        self.calls.append({"verb": "write_bytes", "path": path, "content": content, "elevated": elevated})
+        if self.write_error is not None:
+            raise self.write_error
+        self.files[path] = content
+        return
+
+    def read_bytes(self, path: str, elevated: bool = False) -> bytes:
+        self.calls.append({"verb": "read_bytes", "path": path, "elevated": elevated})
+        if self.read_error is not None:
+            raise self.read_error
+        if path not in self.files:
+            errmsg = "No such file: {}".format(path)
+            raise FileNotFoundError(errmsg)
+        rtnval = self.files[path]
+        return rtnval
+
+
+@dataclass
+class _MockTextFileOperator:
+    """
+        A file operator that implements only the text ``IFileOperator``.
+    """
+    calls: list = field(default_factory=list)
+
+    def write_text(self, path: str, content: str, elevated: bool = False) -> None:
+        self.calls.append({"verb": "write_text", "path": path})
+        return
+
+    def read_text(self, path: str, elevated: bool = False) -> str:
+        self.calls.append({"verb": "read_text", "path": path})
+        return ""
+
+
+_SH_CAT_WRITE_ARGV = ["sh", "-c", '"$1" > "$2"', "sh", "cat", _BINARY_PATH]
+_CAT_READ_ARGV = ["cat", _BINARY_PATH]
+_WINDOWS_BINARY_PATH = "S:\\EFI\\BOOT\\BOOTX64.EFI"
+
+
+def _seed_linux_mounted(runner: _MockCommandRunner) -> None:
+    runner.results[("findmnt", "/boot/efi", "--json")] = _ok(
+        stdout=_FINDMNT_JSON_MOUNTED,
+    )
+    runner.results[("lsblk", "-f", "--json")] = _ok(stdout=_LSBLK_JSON)
+    return
+
+
+def _seed_windows_mounted(runner: _MockCommandRunner) -> None:
+    partition_command = (
+        "Get-Partition | Where-Object { $_.Type -eq 'System' } | ConvertTo-Json"
+    )
+    runner.results[
+        ("powershell", "-NoProfile", "-Command", partition_command)
+    ] = _ok(stdout=_GET_PARTITION_JSON)
+    runner.results[
+        ("powershell", "-NoProfile", "-Command", "Get-Volume | ConvertTo-Json")
+    ] = _ok(stdout=_GET_VOLUME_JSON)
+    return
+
+
+def _file_channel_calls(runner: _MockCommandRunner) -> list:
+    """
+        Runner calls that carry ESP file content (any channel).
+    """
+    rtnval = []
+    for call in runner.calls:
+        argv = call["args"]
+        script = argv[-1] or ""
+        if argv[0] in ("sh", "cat", "tee") or "AllBytes" in script or "Standard" in script:
+            rtnval.append(call)
+    return rtnval
+
+
+def test_read_esp_file_linux_uses_binary_file_operator_when_given():
+    """
+        W11 / MYT-194: with a file operator that implements
+        ``IBinaryFileOperator`` the file is read with ``read_bytes`` (not
+        elevated), byte for byte, and no file command runs.
+    """
+    runner = _MockCommandRunner()
+    _seed_linux_mounted(runner)
+    operator = _MockBinaryFileOperator(files={_BINARY_PATH: _BINARY_PAYLOAD})
+    config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config, file_operator=operator)
+
+    content = manager.read_esp_file(path="/EFI/BOOT/BOOTX64.EFI")
+    testbase.assert_equal(content.content, _BINARY_PAYLOAD)
+    testbase.assert_equal(content.is_text, False)
+    testbase.assert_equal(
+        operator.calls,
+        [{"verb": "read_bytes", "path": _BINARY_PATH, "elevated": False}],
+    )
+    testbase.assert_equal(_file_channel_calls(runner), [])
+    testbase.assert_equal(manager.file_operator is operator, True)
+    return
+
+
+def test_read_esp_file_binary_file_operator_error_raises_query_error():
+    """
+        W11: a failing ``read_bytes`` surfaces as ``UefiEspQueryError``
+        naming the path, chained to the operator's error.
+    """
+    runner = _MockCommandRunner()
+    _seed_linux_mounted(runner)
+    operator = _MockBinaryFileOperator()
+    config = UefiEspManagerConfig(override_host_os="Linux")
+    manager = UefiEspManager(runner=runner, config=config, file_operator=operator)
+
+    caught = None
+    try:
+        manager.read_esp_file(path="/EFI/BOOT/BOOTX64.EFI")
+    except UefiEspQueryError as query_err:
+        caught = query_err
+    testbase.assert_equal(caught is not None, True)
+    testbase.assert_equal(_BINARY_PATH in str(caught), True)
+    testbase.assert_equal(isinstance(caught.__cause__, FileNotFoundError), True)
+    return
+
+
+def test_write_esp_file_linux_uses_binary_file_operator_when_given():
+    """
+        W11 / MYT-194: the write goes through ``write_bytes`` with the raw
+        content and ``elevated=config.elevated``; the probe found no file,
+        and no file command runs.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    _seed_linux_mounted(runner)
+    operator = _MockBinaryFileOperator()
+    config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config, file_operator=operator)
+
+    result = manager.write_esp_file(path="/EFI/BOOT/BOOTX64.EFI", content=_BINARY_PAYLOAD)
+    testbase.assert_equal(result.status, UefiEspActionStatus.SUCCESS)
+    testbase.assert_equal(result.path, "/EFI/BOOT/BOOTX64.EFI")
+    testbase.assert_equal(result.mountpoint, "/boot/efi")
+    testbase.assert_equal(
+        operator.calls,
+        [
+            {"verb": "read_bytes", "path": _BINARY_PATH, "elevated": False},
+            {
+                "verb": "write_bytes",
+                "path": _BINARY_PATH,
+                "content": _BINARY_PAYLOAD,
+                "elevated": True,
+            },
+        ],
+    )
+    testbase.assert_equal(_file_channel_calls(runner), [])
+    return
+
+
+def test_write_esp_file_binary_file_operator_skips_identical_content():
+    """
+        W11: the idempotency probe reads through ``read_bytes``; identical
+        bytes give ``SKIPPED`` and no ``write_bytes``.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    _seed_linux_mounted(runner)
+    operator = _MockBinaryFileOperator(files={_BINARY_PATH: _BINARY_PAYLOAD})
+    config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config, file_operator=operator)
+
+    result = manager.write_esp_file(path="/EFI/BOOT/BOOTX64.EFI", content=_BINARY_PAYLOAD)
+    testbase.assert_equal(result.status, UefiEspActionStatus.SKIPPED)
+    write_calls = [c for c in operator.calls if c["verb"] == "write_bytes"]
+    testbase.assert_equal(write_calls, [])
+    return
+
+
+def test_write_esp_file_binary_file_operator_failure_returns_failed_without_content():
+    """
+        W11 (spec 7.6): a failing ``write_bytes`` returns ``FAILED`` whose
+        detail carries the operator's message; the content is not in it.
+    """
+    secret_content = b"password_pbkdf2 root grub.pbkdf2.sha512.10000.SECRET"
+    runner = _MockCommandRunner(default_result=_ok())
+    _seed_linux_mounted(runner)
+    operator = _MockBinaryFileOperator(write_error=PermissionError("Permission denied"))
+    config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config, file_operator=operator)
+
+    result = manager.write_esp_file(path="/EFI/BOOT/grub.cfg", content=secret_content)
+    testbase.assert_equal(result.status, UefiEspActionStatus.FAILED)
+    testbase.assert_equal("Permission denied" in (result.detail or ""), True)
+    testbase.assert_equal("PermissionError" in (result.stderr or ""), True)
+    testbase.assert_equal("SECRET" in repr(result), False)
+    return
+
+
+def test_write_esp_file_dry_run_with_binary_file_operator_does_not_touch_it():
+    """
+        W11: dry-run records ``DRY_RUN`` with no command and calls neither
+        the operator nor the runner.
+    """
+    runner = _MockCommandRunner()
+    operator = _MockBinaryFileOperator()
+    config = UefiEspManagerConfig(override_host_os="Linux", dry_run=True)
+    manager = UefiEspManager(runner=runner, config=config, file_operator=operator)
+
+    result = manager.write_esp_file(path="/EFI/BOOT/BOOTX64.EFI", content=_BINARY_PAYLOAD)
+    testbase.assert_equal(result.status, UefiEspActionStatus.DRY_RUN)
+    testbase.assert_equal(result.command, None)
+    testbase.assert_equal(operator.calls, [])
+    testbase.assert_equal(runner.calls, [])
+    return
+
+
+def test_write_esp_file_windows_uses_binary_file_operator_when_given():
+    """
+        W11: on Windows the operator receives the drive-letter path.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    _seed_windows_mounted(runner)
+    operator = _MockBinaryFileOperator()
+    config = UefiEspManagerConfig(override_host_os="Windows", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config, file_operator=operator)
+
+    result = manager.write_esp_file(path="/EFI/BOOT/BOOTX64.EFI", content=_BINARY_PAYLOAD)
+    testbase.assert_equal(result.status, UefiEspActionStatus.SUCCESS)
+    write_calls = [c for c in operator.calls if c["verb"] == "write_bytes"]
+    testbase.assert_equal(len(write_calls), 1)
+    testbase.assert_equal(write_calls[0]["path"], _WINDOWS_BINARY_PATH)
+    testbase.assert_equal(write_calls[0]["elevated"], True)
+    testbase.assert_equal(_file_channel_calls(runner), [])
+    return
+
+
+def test_text_only_file_operator_is_ignored_and_base64_is_used():
+    """
+        W11: a file operator without ``read_bytes`` / ``write_bytes`` is
+        not used; the base64 channel carries the content as before.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    _seed_linux_mounted(runner)
+    runner.results[tuple(_SH_ENCODE_ARGV)] = _fail(stderr="No such file")
+    operator = _MockTextFileOperator()
+    config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config, file_operator=operator)
+
+    result = manager.write_esp_file(path="/EFI/BOOT/BOOTX64.EFI", content=_BINARY_PAYLOAD)
+    testbase.assert_equal(result.status, UefiEspActionStatus.SUCCESS)
+    write_calls = [c for c in runner.calls if c["args"] == _SH_DECODE_ARGV]
+    testbase.assert_equal(len(write_calls), 1)
+    testbase.assert_equal(base64.b64decode(write_calls[0]["stdin"]), _BINARY_PAYLOAD)
+    testbase.assert_equal(operator.calls, [])
+    return
+
+
+def test_binary_file_operator_is_preferred_over_binary_runner():
+    """
+        W11: when both are available the binary file operator wins.
+    """
+    runner = _BinaryMockCommandRunner(default_result=_ok())
+    _seed_linux_mounted(runner)
+    operator = _MockBinaryFileOperator()
+    config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config, file_operator=operator)
+
+    result = manager.write_esp_file(path="/EFI/BOOT/BOOTX64.EFI", content=_BINARY_PAYLOAD)
+    testbase.assert_equal(result.status, UefiEspActionStatus.SUCCESS)
+    testbase.assert_equal(operator.files[_BINARY_PATH], _BINARY_PAYLOAD)
+    testbase.assert_equal(_file_channel_calls(runner), [])
+    return
+
+
+def test_read_esp_file_linux_binary_runner_uses_cat_with_capture_bytes():
+    """
+        W11 / MYT-194: a runner that declares ``binary_stdin`` reads the
+        file with ``cat <path>`` and ``capture_bytes=True``; the result is
+        ``RunResult.stdout_bytes`` and base64 is not used.
+    """
+    runner = _BinaryMockCommandRunner()
+    _seed_linux_mounted(runner)
+    runner.results[tuple(_CAT_READ_ARGV)] = RunResult(
+        exit_code=0, stdout="", stderr="", stdout_bytes=_BINARY_PAYLOAD,
+    )
+    config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config)
+
+    content = manager.read_esp_file(path="/EFI/BOOT/BOOTX64.EFI")
+    testbase.assert_equal(content.content, _BINARY_PAYLOAD)
+    read_calls = [c for c in runner.calls if c["args"] == _CAT_READ_ARGV]
+    testbase.assert_equal(len(read_calls), 1)
+    testbase.assert_equal(read_calls[0]["capture_bytes"], True)
+    testbase.assert_equal(read_calls[0]["elevated"], False)
+    base64_calls = [c for c in runner.calls if "base64" in c["args"]]
+    testbase.assert_equal(base64_calls, [])
+    # Only the file read asks for bytes; discovery stays on text.
+    other_calls = [c for c in runner.calls if c["args"] != _CAT_READ_ARGV]
+    testbase.assert_equal([c["capture_bytes"] for c in other_calls], [False] * len(other_calls))
+    return
+
+
+def test_read_esp_file_binary_runner_without_stdout_bytes_raises():
+    """
+        W11: a runner that declares ``binary_stdin`` but returns no
+        ``stdout_bytes`` makes the read fail rather than guess.
+    """
+    runner = _BinaryMockCommandRunner()
+    _seed_linux_mounted(runner)
+    runner.results[tuple(_CAT_READ_ARGV)] = _ok(stdout="MZ")
+    config = UefiEspManagerConfig(override_host_os="Linux")
+    manager = UefiEspManager(runner=runner, config=config)
+
+    caught = None
+    try:
+        manager.read_esp_file(path="/EFI/BOOT/BOOTX64.EFI")
+    except UefiEspQueryError as query_err:
+        caught = query_err
+    testbase.assert_equal(caught is not None, True)
+    testbase.assert_equal("stdout_bytes" in str(caught), True)
+    return
+
+
+def test_write_esp_file_linux_binary_runner_sends_raw_bytes_on_stdin():
+    """
+        W11 / MYT-194: a runner that declares ``binary_stdin`` receives the
+        raw bytes on stdin for ``sh -c '"$1" > "$2"' sh cat <path>``,
+        elevated as configured; base64 is not used.
+    """
+    runner = _BinaryMockCommandRunner(default_result=_ok())
+    _seed_linux_mounted(runner)
+    runner.results[tuple(_CAT_READ_ARGV)] = _fail(stderr="No such file")
+    config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config)
+
+    result = manager.write_esp_file(path="/EFI/BOOT/BOOTX64.EFI", content=_BINARY_PAYLOAD)
+    testbase.assert_equal(result.status, UefiEspActionStatus.SUCCESS)
+    testbase.assert_equal(result.command, _SH_CAT_WRITE_ARGV)
+    write_calls = [c for c in runner.calls if c["args"] == _SH_CAT_WRITE_ARGV]
+    testbase.assert_equal(len(write_calls), 1)
+    testbase.assert_equal(write_calls[0]["stdin"], _BINARY_PAYLOAD)
+    testbase.assert_equal(write_calls[0]["elevated"], True)
+    probe_calls = [c for c in runner.calls if c["args"] == _CAT_READ_ARGV]
+    testbase.assert_equal(len(probe_calls), 1)
+    testbase.assert_equal(probe_calls[0]["capture_bytes"], True)
+    base64_calls = [c for c in runner.calls if "base64" in c["args"]]
+    testbase.assert_equal(base64_calls, [])
+    return
+
+
+def test_write_esp_file_binary_runner_skips_identical_content():
+    """
+        W11: the probe compares ``stdout_bytes``; identical bytes give
+        ``SKIPPED`` and no write runs.
+    """
+    runner = _BinaryMockCommandRunner(default_result=_ok())
+    _seed_linux_mounted(runner)
+    runner.results[tuple(_CAT_READ_ARGV)] = RunResult(
+        exit_code=0, stdout="", stderr="", stdout_bytes=_BINARY_PAYLOAD,
+    )
+    config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config)
+
+    result = manager.write_esp_file(path="/EFI/BOOT/BOOTX64.EFI", content=_BINARY_PAYLOAD)
+    testbase.assert_equal(result.status, UefiEspActionStatus.SKIPPED)
+    write_calls = [c for c in runner.calls if c["args"] == _SH_CAT_WRITE_ARGV]
+    testbase.assert_equal(write_calls, [])
+    return
+
+
+def test_write_esp_file_binary_runner_probe_without_stdout_bytes_still_writes():
+    """
+        W11: a probe that returns no ``stdout_bytes`` is not taken as an
+        identical file; the write proceeds.
+    """
+    runner = _BinaryMockCommandRunner(default_result=_ok())
+    _seed_linux_mounted(runner)
+    runner.results[tuple(_CAT_READ_ARGV)] = _ok(stdout="")
+    config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config)
+
+    result = manager.write_esp_file(path="/EFI/BOOT/BOOTX64.EFI", content=b"")
+    testbase.assert_equal(result.status, UefiEspActionStatus.SUCCESS)
+    write_calls = [c for c in runner.calls if c["args"] == _SH_CAT_WRITE_ARGV]
+    testbase.assert_equal(len(write_calls), 1)
+    return
+
+
+def test_write_esp_file_dry_run_binary_runner_records_raw_command():
+    """
+        W11: the dry-run command for a binary runner is the raw-bytes
+        command that would really be dispatched (Linux and macOS).
+    """
+    runner = _BinaryMockCommandRunner()
+    config = UefiEspManagerConfig(override_host_os="Linux", dry_run=True)
+    manager = UefiEspManager(runner=runner, config=config)
+
+    result = manager.write_esp_file(path="/EFI/BOOT/BOOTX64.EFI", content=_BINARY_PAYLOAD)
+    testbase.assert_equal(result.status, UefiEspActionStatus.DRY_RUN)
+    testbase.assert_equal(result.command, _SH_CAT_WRITE_ARGV)
+    testbase.assert_equal(runner.calls, [])
+
+    darwin_runner = _BinaryMockCommandRunner()
+    darwin_config = UefiEspManagerConfig(override_host_os="Darwin", dry_run=True)
+    darwin_manager = UefiEspManager(runner=darwin_runner, config=darwin_config)
+    darwin_result = darwin_manager.write_esp_file(path="/EFI/BOOT/BOOTX64.EFI", content=b"x")
+    testbase.assert_equal(
+        darwin_result.command,
+        ["sh", "-c", '"$1" > "$2"', "sh", "cat", "/Volumes/EFI/EFI/BOOT/BOOTX64.EFI"],
+    )
+    testbase.assert_equal(darwin_runner.calls, [])
+    return
+
+
+def test_read_and_write_esp_file_windows_binary_runner():
+    """
+        W11 / MYT-194: on Windows a binary runner reads with
+        ``ReadAllBytes`` written to the raw stdout stream
+        (``capture_bytes=True``) and writes raw stdin bytes into
+        ``[IO.File]::Create``; no base64 conversion is in either script.
+    """
+    read_command = (
+        "$bytes = [System.IO.File]::ReadAllBytes('S:\\EFI\\BOOT\\BOOTX64.EFI'); "
+        "$stdout = [Console]::OpenStandardOutput(); "
+        "$stdout.Write($bytes, 0, $bytes.Length); "
+        "$stdout.Flush()"
+    )
+    write_command = (
+        "$stdin = [Console]::OpenStandardInput(); "
+        "$file = [System.IO.File]::Create('S:\\EFI\\BOOT\\BOOTX64.EFI'); "
+        "try { $stdin.CopyTo($file) } finally { $file.Dispose() }"
+    )
+    runner = _BinaryMockCommandRunner(default_result=_ok())
+    _seed_windows_mounted(runner)
+    runner.results[("powershell", "-NoProfile", "-Command", read_command)] = RunResult(
+        exit_code=0, stdout="", stderr="", stdout_bytes=b"old",
+    )
+    config = UefiEspManagerConfig(override_host_os="Windows", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config)
+
+    content = manager.read_esp_file(path="/EFI/BOOT/BOOTX64.EFI")
+    testbase.assert_equal(content.content, b"old")
+
+    result = manager.write_esp_file(path="/EFI/BOOT/BOOTX64.EFI", content=_BINARY_PAYLOAD)
+    testbase.assert_equal(result.status, UefiEspActionStatus.SUCCESS)
+    read_calls = [c for c in runner.calls if c["args"][-1] == read_command]
+    testbase.assert_equal(len(read_calls), 2)
+    testbase.assert_equal([c["capture_bytes"] for c in read_calls], [True, True])
+    write_calls = [c for c in runner.calls if c["args"][-1] == write_command]
+    testbase.assert_equal(len(write_calls), 1)
+    testbase.assert_equal(write_calls[0]["stdin"], _BINARY_PAYLOAD)
+    testbase.assert_equal(write_calls[0]["elevated"], True)
+    base64_calls = [c for c in runner.calls if "Base64" in (c["args"][-1] or "")]
+    testbase.assert_equal(base64_calls, [])
+    return
+
+
+def test_runner_declaring_capabilities_without_binary_stdin_keeps_base64():
+    """
+        W11: a runner whose capabilities do not include ``binary_stdin``
+        never receives ``capture_bytes=True`` or bytes stdin; reads and
+        writes stay on the base64 channel.
+    """
+    runner = _BinaryMockCommandRunner(default_result=_ok(), declare_binary_stdin=False)
+    _seed_linux_mounted(runner)
+    runner.results[tuple(_SH_ENCODE_ARGV)] = _ok(
+        stdout=base64.encodebytes(b"old").decode("ascii"),
+    )
+    config = UefiEspManagerConfig(override_host_os="Linux", elevated=True)
+    manager = UefiEspManager(runner=runner, config=config)
+
+    content = manager.read_esp_file(path="/EFI/BOOT/BOOTX64.EFI")
+    testbase.assert_equal(content.content, b"old")
+    result = manager.write_esp_file(path="/EFI/BOOT/BOOTX64.EFI", content=_BINARY_PAYLOAD)
+    testbase.assert_equal(result.status, UefiEspActionStatus.SUCCESS)
+
+    write_calls = [c for c in runner.calls if c["args"] == _SH_DECODE_ARGV]
+    testbase.assert_equal(len(write_calls), 1)
+    testbase.assert_equal(isinstance(write_calls[0]["stdin"], str), True)
+    testbase.assert_equal([c["capture_bytes"] for c in runner.calls], [False] * len(runner.calls))
     return
