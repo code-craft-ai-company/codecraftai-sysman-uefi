@@ -193,11 +193,27 @@ class ICommandRunner(Protocol):
 ```python
 class IFileOperator(Protocol):
     def list_directory(self, path: str, elevated: bool = False) -> list[str]: ...
-    def read_bytes(self, path: str, elevated: bool = False) -> bytes: ...
-    def write_bytes(self, path: str, content: bytes, elevated: bool = False) -> None: ...
     def delete(self, path: str, elevated: bool = False) -> None: ...
     def exists(self, path: str) -> bool: ...
 ```
+
+### `IBinaryFileOperator` (from `codecraftai-foundations` 1.4.0, D52)
+
+The byte-level methods live on a separate, `runtime_checkable` protocol so that
+`IFileOperator` stays unchanged:
+
+```python
+@runtime_checkable
+class IBinaryFileOperator(Protocol):
+    def write_bytes(self, path: str, content: bytes, elevated: bool = False) -> None: ...
+    def read_bytes(self, path: str, elevated: bool = False) -> bytes: ...
+```
+
+`UefiEspManager(runner, config=None, *, file_operator=None)` uses `file_operator` for
+`read_esp_file` / `write_esp_file` content only when
+`isinstance(file_operator, IBinaryFileOperator)`.  Otherwise the runner carries the
+content: raw bytes (bytes stdin, `capture_bytes=True` / `RunResult.stdout_bytes`) when
+`runner_capabilities(runner).binary_stdin`, else base64 text (MYT-194).
 
 ---
 
@@ -275,7 +291,7 @@ subsequent `Get-Volume` call for the `DriveLetter` → `mountpoint` field.
 |---|---|---|
 | `mount_esp` | ESP already mounted at requested mountpoint | `get_esp_info().mountpoint` |
 | `unmount_esp` | Mountpoint is not currently an ESP mount | `get_esp_info().mountpoint` |
-| `write_esp_file` | Existing file byte-identical to desired content | `IFileOperator.read_bytes` |
+| `write_esp_file` | Existing file byte-identical to desired content | `IBinaryFileOperator.read_bytes`, else the runner's raw or base64 read |
 | `delete_esp_file` | Path does not exist | `IFileOperator.exists` |
 
 ---
@@ -380,7 +396,7 @@ All write failures (including "ESP not mounted" for `write_esp_file` /
 **Validates: Requirements 6.2**
 
 ### Property 18: Read File Delegates to File Operator
-*For any* `read_esp_file(path)` with the ESP mounted, the system invokes `IFileOperator.read_bytes(<mount>/<path>)`.
+*For any* `read_esp_file(path)` with the ESP mounted, the system invokes `IBinaryFileOperator.read_bytes(<mount>/<path>)` when the manager's file operator implements it (otherwise the runner reads the file, raw or base64).
 **Validates: Requirements 6.1**
 
 ### Property 19: Write File Precondition Fails Not-Mounted
@@ -392,7 +408,7 @@ All write failures (including "ESP not mounted" for `write_esp_file` /
 **Validates: Requirements 7.3**
 
 ### Property 21: Write File Delegates to File Operator
-*For any* `write_esp_file(path, content)` with the ESP mounted and bytes differing, the system invokes `IFileOperator.write_bytes(<mount>/<path>, content)`.
+*For any* `write_esp_file(path, content)` with the ESP mounted and bytes differing, the system invokes `IBinaryFileOperator.write_bytes(<mount>/<path>, content)` when the manager's file operator implements it (otherwise the runner writes the file, raw or base64).
 **Validates: Requirements 7.1**
 
 ### Property 22: Delete File Idempotency

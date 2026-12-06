@@ -19,29 +19,47 @@
         verb through ``_dispatch_<linux|darwin|windows>_<verb>`` private
         methods.
 
-    File-I/O via runner only:
-        Unlike the contract's expectation of an ``IFileOperator``-
-        extension surface for ESP file I/O, this implementation routes
-        every file-I/O verb (``list_esp_contents``, ``read_esp_file``,
-        ``write_esp_file``, ``delete_esp_file``) through the same
-        :class:`ICommandRunner` used for mount management.  Linux / macOS
-        use ``ls -la``, ``base64`` (through ``sh``), and ``rm`` against the
-        mounted ESP path; Windows dispatches PowerShell ``Get-ChildItem``,
-        ``ReadAllBytes`` / ``WriteAllBytes``, and ``Remove-Item``.  This
-        choice keeps the package free of the additional file-operator
-        dependency and matches the established pattern across every
-        ``codecraftai-sysman-*`` Layer-3 feature.
+    File I/O:
+        Discovery, mount management, ``list_esp_contents`` and
+        ``delete_esp_file`` always go through the injected
+        :class:`ICommandRunner` (``ls -la`` / ``rm`` on Linux / macOS,
+        PowerShell ``Get-ChildItem`` / ``Remove-Item`` on Windows).  The
+        content of ``read_esp_file`` and ``write_esp_file`` (and the write
+        idempotency probe) travels over the first of three channels that
+        is available, chosen on every call:
 
-    Binary content (MYT-194):
-        The runner's stdin / stdout are text, so every ESP file read and
-        write goes through one base64 channel, whatever the content:
-        ``read_esp_file`` and the write idempotency probe read the file as
-        base64 (``base64 < <file>`` through ``sh`` on Linux / macOS,
-        ``[Convert]::ToBase64String([IO.File]::ReadAllBytes(...))`` on
-        Windows) and decode it here; ``write_esp_file`` sends base64 on
-        stdin that the host decodes into the file (``base64 --decode``
-        through ``sh``, ``WriteAllBytes`` on Windows).  Text and binary
-        files (EFI images, capsules, fonts) round-trip byte for byte.
+        1. **Binary file operator.**  When the manager was given a
+           ``file_operator`` that implements
+           :class:`ccai.interfaces.ibinaryfileoperator.IBinaryFileOperator`,
+           the bytes go through its ``read_bytes`` / ``write_bytes``
+           (writes pass ``elevated=config.elevated``, reads never elevate).
+           A file operator that only implements the text
+           ``IFileOperator`` is not used.
+        2. **Binary runner.**  Otherwise, when the runner declares
+           ``binary_stdin`` (see
+           :func:`ccai.interfaces.icommandrunner.runner_capabilities`),
+           writes send the raw bytes on stdin (``sh -c '"$1" > "$2"' sh cat
+           <file>`` on Linux / macOS, ``[Console]::OpenStandardInput()``
+           copied into ``[IO.File]::Create(...)`` on Windows) and reads use
+           ``capture_bytes=True`` (``cat <file>``; ``ReadAllBytes`` written
+           to ``[Console]::OpenStandardOutput()`` on Windows) and take
+           :attr:`RunResult.stdout_bytes`.
+        3. **base64 (fallback, MYT-194).**  Otherwise the runner's stdin /
+           stdout are text, so the file is read as base64 (``base64 <
+           <file>`` through ``sh`` on Linux / macOS,
+           ``[Convert]::ToBase64String([IO.File]::ReadAllBytes(...))`` on
+           Windows) and decoded here, and writes send base64 on stdin that
+           the host decodes into the file (``base64 --decode`` through
+           ``sh``, ``WriteAllBytes`` on Windows).
+
+        Every channel returns text and binary files (EFI images, capsules,
+        fonts) byte for byte, skips a write whose content is byte-identical
+        to the existing file, and runs nothing in dry-run mode.  On the two
+        runner channels the content goes on stdin, never on argv; a runner
+        that does not declare ``private_stdin`` may deliver stdin by other
+        means (for example on a remote command line), so for files that
+        hold secrets give the manager a binary file operator or a runner
+        that declares ``private_stdin``.
 
     Path normalization:
         Linux / macOS use forward-slash POSIX paths.  Windows accepts
@@ -77,9 +95,11 @@ import json
 import os
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Union
 
-from ccai.interfaces.icommandrunner import ICommandRunner
+from ccai.interfaces.ibinaryfileoperator import IBinaryFileOperator
+from ccai.interfaces.icommandrunner import ICommandRunner, runner_capabilities
+from ccai.interfaces.ifileoperator import IFileOperator
 
 from ccai.sysman.common.featurebase import (
     ActionStatus,
@@ -118,6 +138,14 @@ _ESP_PATH_ESCAPE_TOKEN = "esp_path_escapes_mountpoint"
 # the script text, so no path can be read as shell syntax.
 _SH_BASE64_DECODE_TO_FILE = '"$1" --decode > "$2"'
 _SH_BASE64_ENCODE_FILE = '"$1" < "$2"'
+# Binary-runner write (W11): "$1" is ``cat``, which copies the raw stdin
+# bytes into "$2".
+_SH_COPY_STDIN_TO_FILE = '"$1" > "$2"'
+
+# The channel that carries ESP file content (see the module docstring).
+_FILE_CHANNEL_OPERATOR = "binary-file-operator"
+_FILE_CHANNEL_BINARY_STDIN = "binary-runner"
+_FILE_CHANNEL_BASE64 = "base64"
 
 # Every character the PowerShell tokenizer accepts as a single quote
 # (ASCII apostrophe plus the four typographic forms).  Each one ends a
@@ -164,8 +192,10 @@ class UefiEspManagerConfig(FeatureConfig):
         :param mount_path: Path / argv-name of ``mount``.
         :param umount_path: Path / argv-name of ``umount``.
         :param ls_path: Path / argv-name of ``ls``.
-        :param cat_path: No longer used (reads go through ``base64``,
-                         MYT-194); kept so existing configurations load.
+        :param cat_path: Path / argv-name of ``cat`` (Linux / macOS), used
+                         only when the runner declares ``binary_stdin``
+                         (raw-bytes reads and writes); the base64 channel
+                         does not use it.
         :param tee_path: No longer used (writes go through ``base64``,
                          MYT-194); kept so existing configurations load.
         :param rm_path: Path / argv-name of ``rm``.
@@ -331,7 +361,9 @@ class UefiEspManager(BaseFeatureManager):
         Per-host-OS UEFI ESP manager.  Each verb routes through a
         ``_dispatch_<host>_<verb>`` private helper selected by
         ``self._host_os``.  All commands flow through the injected
-        :class:`ICommandRunner`.
+        :class:`ICommandRunner`; ESP file content goes through an
+        optional binary file operator when one is given (see the module
+        docstring).
     """
 
     result_class = UefiEspActionResult
@@ -342,17 +374,26 @@ class UefiEspManager(BaseFeatureManager):
         self,
         runner: ICommandRunner,
         config: Optional[UefiEspManagerConfig] = None,
+        *,
+        file_operator: Optional[Union[IBinaryFileOperator, IFileOperator]] = None,
     ) -> None:
         """
             :param runner: The command runner.
             :param config: Manager configuration.  Defaults to
                            :class:`UefiEspManagerConfig` with no
                            overrides.
+            :param file_operator: Optional file operator for the content
+                                  of ``read_esp_file`` / ``write_esp_file``.
+                                  It is used only when it implements
+                                  :class:`IBinaryFileOperator`
+                                  (``read_bytes`` / ``write_bytes``);
+                                  otherwise the runner carries the content.
         """
         if config is None:
             config = UefiEspManagerConfig()
         super().__init__(runner=runner, config=config)
         self._typed_config: UefiEspManagerConfig = config
+        self._file_operator: Optional[Union[IBinaryFileOperator, IFileOperator]] = file_operator
         # MYT-487: the Linux mountpoint this manager last mounted the ESP
         # at (or found it at), so the probes look where the ESP really is
         # instead of only at ``default_mountpoint_linux``.
@@ -365,6 +406,13 @@ class UefiEspManager(BaseFeatureManager):
             The active :class:`UefiEspManagerConfig`.
         """
         return self._typed_config
+
+    @property
+    def file_operator(self) -> Optional[Union[IBinaryFileOperator, IFileOperator]]:
+        """
+            The file operator given at construction, or ``None``.
+        """
+        return self._file_operator
 
     # ------------------------------------------------------------------
     # Read verbs
@@ -937,7 +985,7 @@ class UefiEspManager(BaseFeatureManager):
         path: str,
     ) -> UefiEspFileContent:
         full_path = self._join_esp_path(mountpoint=mountpoint, relative=path)
-        rtnval = self._read_file_through_base64(full_path=full_path)
+        rtnval = self._read_file_content(full_path=full_path)
         return rtnval
 
     def _dispatch_linux_mount_esp(
@@ -991,6 +1039,17 @@ class UefiEspManager(BaseFeatureManager):
         relative_path: str,
         mountpoint: str,
     ) -> UefiEspActionResult:
+        channel = self._select_file_channel()
+        if channel != _FILE_CHANNEL_BASE64:
+            rtnval = self._write_file_through_binary_channel(
+                channel=channel,
+                full_path=full_path,
+                content=content,
+                relative_path=relative_path,
+                mountpoint=mountpoint,
+            )
+            return rtnval
+
         # MYT-194: the runner's stdin is text; every write travels as
         # base64 and is decoded on the host, text or binary alike.
         command = self._build_posix_binary_write_command(
@@ -1129,7 +1188,7 @@ class UefiEspManager(BaseFeatureManager):
         path: str,
     ) -> UefiEspFileContent:
         full_path = self._join_esp_path(mountpoint=mountpoint, relative=path)
-        rtnval = self._read_file_through_base64(full_path=full_path)
+        rtnval = self._read_file_content(full_path=full_path)
         return rtnval
 
     def _dispatch_darwin_mount_esp(
@@ -1173,6 +1232,17 @@ class UefiEspManager(BaseFeatureManager):
         relative_path: str,
         mountpoint: str,
     ) -> UefiEspActionResult:
+        channel = self._select_file_channel()
+        if channel != _FILE_CHANNEL_BASE64:
+            rtnval = self._write_file_through_binary_channel(
+                channel=channel,
+                full_path=full_path,
+                content=content,
+                relative_path=relative_path,
+                mountpoint=mountpoint,
+            )
+            return rtnval
+
         # MYT-194: the runner's stdin is text; every write travels as
         # base64 and is decoded on the host, text or binary alike.
         command = self._build_posix_binary_write_command(
@@ -1325,7 +1395,7 @@ class UefiEspManager(BaseFeatureManager):
         path: str,
     ) -> UefiEspFileContent:
         full_path = self._join_esp_path(mountpoint=mountpoint, relative=path)
-        rtnval = self._read_file_through_base64(full_path=full_path)
+        rtnval = self._read_file_content(full_path=full_path)
         return rtnval
 
     def _dispatch_windows_mount_esp(
@@ -1378,6 +1448,17 @@ class UefiEspManager(BaseFeatureManager):
         relative_path: str,
         mountpoint: str,
     ) -> UefiEspActionResult:
+        channel = self._select_file_channel()
+        if channel != _FILE_CHANNEL_BASE64:
+            rtnval = self._write_file_through_binary_channel(
+                channel=channel,
+                full_path=full_path,
+                content=content,
+                relative_path=relative_path,
+                mountpoint=mountpoint,
+            )
+            return rtnval
+
         # MYT-194: every write travels as base64 on stdin and is written
         # with WriteAllBytes, text or binary alike.
         payload = self._payload_to_base64(content=content)
@@ -1576,11 +1657,24 @@ class UefiEspManager(BaseFeatureManager):
     ) -> Optional[bytes]:
         """
             Read the current bytes of ``full_path`` for the idempotency
-            probe through the base64 channel (MYT-194).  Returns ``None``
-            on any error so the caller proceeds with the write.
+            probe through the active file channel (binary file operator,
+            binary runner, or base64 for MYT-194).  Returns ``None`` on any
+            error so the caller proceeds with the write.
 
             :param full_path: Full path on the mounted ESP.
         """
+        channel = self._select_file_channel()
+        if channel == _FILE_CHANNEL_OPERATOR:
+            rtnval = self._safe_read_existing_bytes_through_operator(
+                full_path=full_path,
+            )
+            return rtnval
+        if channel == _FILE_CHANNEL_BINARY_STDIN:
+            rtnval = self._safe_read_existing_bytes_through_binary_runner(
+                full_path=full_path,
+            )
+            return rtnval
+
         command = self._build_read_base64_command(full_path=full_path)
         if command is None:
             rtnval: Optional[bytes] = None
@@ -1662,6 +1756,346 @@ class UefiEspManager(BaseFeatureManager):
             ) from decode_err
 
         rtnval = self._wrap_read_bytes(path=full_path, content=content)
+        return rtnval
+
+    # ------------------------------------------------------------------
+    # Binary file channels (W11): binary file operator, binary runner
+    # ------------------------------------------------------------------
+
+    def _select_file_channel(self) -> str:
+        """
+            Pick the channel for ESP file content, in order of preference:
+            a file operator that implements :class:`IBinaryFileOperator`,
+            then a runner that declares ``binary_stdin``, then base64.
+
+            :returns: One of ``_FILE_CHANNEL_OPERATOR``,
+                      ``_FILE_CHANNEL_BINARY_STDIN``,
+                      ``_FILE_CHANNEL_BASE64``.
+        """
+        if self._file_operator is not None and isinstance(self._file_operator, IBinaryFileOperator):
+            rtnval = _FILE_CHANNEL_OPERATOR
+        elif runner_capabilities(self._runner).binary_stdin:
+            rtnval = _FILE_CHANNEL_BINARY_STDIN
+        else:
+            rtnval = _FILE_CHANNEL_BASE64
+        return rtnval
+
+    def _read_file_content(self, *, full_path: str) -> UefiEspFileContent:
+        """
+            Read a file over the active channel and return its exact bytes.
+
+            :param full_path: Full path on the mounted ESP.
+
+            :returns: A :class:`UefiEspFileContent`.
+            :raises UefiEspQueryError: When the read fails.
+        """
+        channel = self._select_file_channel()
+        if channel == _FILE_CHANNEL_OPERATOR:
+            rtnval = self._read_file_through_operator(full_path=full_path)
+        elif channel == _FILE_CHANNEL_BINARY_STDIN:
+            rtnval = self._read_file_through_binary_runner(full_path=full_path)
+        else:
+            rtnval = self._read_file_through_base64(full_path=full_path)
+        return rtnval
+
+    def _coerce_operator_bytes(self, *, value: object) -> Optional[bytes]:
+        """
+            Accept what a binary file operator's ``read_bytes`` returned
+            when it is bytes-like.
+
+            :param value: The returned value.
+
+            :returns: The value as ``bytes``, or ``None`` when it is not
+                      bytes-like.
+        """
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            rtnval: Optional[bytes] = bytes(value)
+        else:
+            rtnval = None
+        return rtnval
+
+    def _read_file_through_operator(self, *, full_path: str) -> UefiEspFileContent:
+        """
+            Read a file with the binary file operator's ``read_bytes``
+            (never elevated).
+
+            :param full_path: Full path on the mounted ESP.
+
+            :returns: A :class:`UefiEspFileContent`.
+            :raises UefiEspQueryError: When ``read_bytes`` raises an
+                                       ``Exception`` or returns something
+                                       that is not bytes.
+        """
+        try:
+            returned = self._file_operator.read_bytes(full_path, elevated=False)
+        except Exception as read_err:
+            err_msg = "read_bytes failed for {}: {}: {}".format(
+                full_path, type(read_err).__name__, read_err,
+            )
+            raise UefiEspQueryError(message=err_msg) from read_err
+
+        content = self._coerce_operator_bytes(value=returned)
+        if content is None:
+            err_msg = "read_bytes for {} returned {}, not bytes".format(
+                full_path, type(returned).__name__,
+            )
+            raise UefiEspQueryError(message=err_msg)
+
+        rtnval = self._wrap_read_bytes(path=full_path, content=content)
+        return rtnval
+
+    def _safe_read_existing_bytes_through_operator(
+        self,
+        *,
+        full_path: str,
+    ) -> Optional[bytes]:
+        """
+            Idempotency probe over the binary file operator.  Returns
+            ``None`` when ``read_bytes`` raises an ``Exception`` (for
+            example because the file does not exist yet) or returns
+            something that is not bytes, so the caller proceeds with the
+            write.
+
+            :param full_path: Full path on the mounted ESP.
+        """
+        try:
+            returned = self._file_operator.read_bytes(full_path, elevated=False)
+        except Exception:
+            rtnval: Optional[bytes] = None
+            return rtnval
+
+        rtnval = self._coerce_operator_bytes(value=returned)
+        return rtnval
+
+    def _run_binary_read(self, *, full_path: str):
+        """
+            Run the raw-bytes read command with ``capture_bytes=True``.
+            Called only when the runner declares ``binary_stdin``.
+
+            :param full_path: Full path on the mounted ESP.
+
+            :returns: A ``(command, run_result)`` tuple.
+        """
+        command = self._build_binary_read_command(full_path=full_path)
+        run_result = self._runner.run(
+            list(command),
+            elevated=False,
+            capture_bytes=True,
+        )
+        rtnval = (command, run_result)
+        return rtnval
+
+    def _read_file_through_binary_runner(self, *, full_path: str) -> UefiEspFileContent:
+        """
+            Read a file as raw bytes through a runner that declares
+            ``binary_stdin`` (``capture_bytes=True``,
+            :attr:`RunResult.stdout_bytes`).
+
+            :param full_path: Full path on the mounted ESP.
+
+            :returns: A :class:`UefiEspFileContent`.
+            :raises UefiEspQueryError: When the command fails or the runner
+                                       returns no ``stdout_bytes``.
+        """
+        command, run_result = self._run_binary_read(full_path=full_path)
+        if run_result.exit_code != 0:
+            raise UefiEspQueryError(
+                command=command,
+                exit_code=run_result.exit_code,
+                stderr=run_result.stderr,
+            )
+
+        if run_result.stdout_bytes is None:
+            raise UefiEspQueryError(
+                command=command,
+                exit_code=run_result.exit_code,
+                stderr=run_result.stderr,
+                message=(
+                    "the runner declares binary_stdin but returned no "
+                    "stdout_bytes for capture_bytes=True"
+                ),
+            )
+
+        rtnval = self._wrap_read_bytes(path=full_path, content=run_result.stdout_bytes)
+        return rtnval
+
+    def _safe_read_existing_bytes_through_binary_runner(
+        self,
+        *,
+        full_path: str,
+    ) -> Optional[bytes]:
+        """
+            Idempotency probe through a runner that declares
+            ``binary_stdin``.  Returns ``None`` when the command fails or
+            the runner returns no ``stdout_bytes``.
+
+            :param full_path: Full path on the mounted ESP.
+        """
+        _, run_result = self._run_binary_read(full_path=full_path)
+        if run_result.exit_code != 0:
+            rtnval: Optional[bytes] = None
+            return rtnval
+
+        rtnval = run_result.stdout_bytes
+        return rtnval
+
+    def _write_file_through_binary_channel(
+        self,
+        *,
+        channel: str,
+        full_path: str,
+        content: bytes,
+        relative_path: str,
+        mountpoint: str,
+    ) -> UefiEspActionResult:
+        """
+            Write ``content`` over the binary file operator or, for a runner
+            that declares ``binary_stdin``, as raw bytes on stdin.
+
+            :param channel: ``_FILE_CHANNEL_OPERATOR`` or
+                            ``_FILE_CHANNEL_BINARY_STDIN``.
+            :param full_path: Full path on the mounted ESP.
+            :param content: Raw bytes to write.
+            :param relative_path: The caller's ESP-relative path.
+            :param mountpoint: The active mountpoint.
+
+            :returns: The :class:`UefiEspActionResult`.
+        """
+        if channel == _FILE_CHANNEL_OPERATOR:
+            rtnval = self._write_file_through_operator(
+                full_path=full_path,
+                content=content,
+                relative_path=relative_path,
+                mountpoint=mountpoint,
+            )
+            return rtnval
+
+        command = self._build_binary_write_command(full_path=full_path)
+        rtnval = self._dispatch(
+            command=command,
+            detail=relative_path,
+            stdin=content,
+            operation="write_esp_file",
+            path=relative_path,
+            mountpoint=mountpoint,
+            host_os=self._host_os,
+        )
+        return rtnval
+
+    def _write_file_through_operator(
+        self,
+        *,
+        full_path: str,
+        content: bytes,
+        relative_path: str,
+        mountpoint: str,
+    ) -> UefiEspActionResult:
+        """
+            Write ``content`` with the binary file operator's
+            ``write_bytes`` (``elevated=config.elevated``).  An
+            ``Exception`` from the operator becomes a ``FAILED`` result
+            whose ``detail`` and ``stderr`` carry the operator's error
+            message (the content is never part of it).
+
+            :param full_path: Full path on the mounted ESP.
+            :param content: Raw bytes to write.
+            :param relative_path: The caller's ESP-relative path.
+            :param mountpoint: The active mountpoint.
+
+            :returns: The :class:`UefiEspActionResult`.
+        """
+        try:
+            self._file_operator.write_bytes(
+                full_path,
+                content,
+                elevated=self._config.elevated,
+            )
+        except Exception as write_err:
+            err_msg = "write_bytes failed for {}: {}: {}".format(
+                full_path, type(write_err).__name__, write_err,
+            )
+            failed = self._wrap_result(
+                status=self.status_class.FAILED,
+                detail=err_msg,
+                command=None,
+                stderr=err_msg,
+                path=relative_path,
+                mountpoint=mountpoint,
+                host_os=self._host_os,
+            )
+            return failed
+
+        rtnval = self._wrap_result(
+            status=self.status_class.SUCCESS,
+            detail=relative_path,
+            command=None,
+            path=relative_path,
+            mountpoint=mountpoint,
+            host_os=self._host_os,
+        )
+        return rtnval
+
+    def _build_binary_read_command(self, *, full_path: str) -> list[str]:
+        """
+            Build the argv that prints the raw bytes of ``full_path`` on
+            stdout, for a runner that declares ``binary_stdin``: ``cat
+            <path>`` on Linux / macOS; ``ReadAllBytes`` written to
+            ``[Console]::OpenStandardOutput()`` on Windows.
+
+            :param full_path: Full path on the mounted ESP.
+
+            :returns: The argv list.
+        """
+        if self._host_os == HOST_OS_WINDOWS:
+            ps_command = (
+                "$bytes = [System.IO.File]::ReadAllBytes('{}'); "
+                "$stdout = [Console]::OpenStandardOutput(); "
+                "$stdout.Write($bytes, 0, $bytes.Length); "
+                "$stdout.Flush()"
+            ).format(_ps_escape_single_quoted(value=full_path))
+            rtnval = [
+                self._typed_config.powershell_path,
+                "-NoProfile",
+                "-Command",
+                ps_command,
+            ]
+        else:
+            rtnval = [self._typed_config.cat_path, full_path]
+        return rtnval
+
+    def _build_binary_write_command(self, *, full_path: str) -> list[str]:
+        """
+            Build the argv that copies raw stdin bytes into ``full_path``,
+            for a runner that declares ``binary_stdin``: ``sh -c '"$1" >
+            "$2"' sh cat <path>`` on Linux / macOS;
+            ``[Console]::OpenStandardInput()`` copied into
+            ``[IO.File]::Create(...)`` on Windows.
+
+            :param full_path: Full path on the mounted ESP.
+
+            :returns: The argv list.
+        """
+        if self._host_os == HOST_OS_WINDOWS:
+            ps_command = (
+                "$stdin = [Console]::OpenStandardInput(); "
+                "$file = [System.IO.File]::Create('{}'); "
+                "try {{ $stdin.CopyTo($file) }} finally {{ $file.Dispose() }}"
+            ).format(_ps_escape_single_quoted(value=full_path))
+            rtnval = [
+                self._typed_config.powershell_path,
+                "-NoProfile",
+                "-Command",
+                ps_command,
+            ]
+        else:
+            rtnval = [
+                self._typed_config.sh_path,
+                "-c",
+                _SH_COPY_STDIN_TO_FILE,
+                self._typed_config.sh_path,
+                self._typed_config.cat_path,
+                full_path,
+            ]
         return rtnval
 
     def _require_mounted_path(self, *, verb: str) -> str:
@@ -1907,7 +2341,22 @@ class UefiEspManager(BaseFeatureManager):
         full_path: str,
         content: bytes,
     ) -> Optional[list[str]]:
-        if self._host_os in (HOST_OS_LINUX, HOST_OS_DARWIN):
+        """
+            Build the command a dry-run write records: the one the active
+            channel would dispatch.  The binary-file-operator channel runs
+            no command, so it records ``None``.
+
+            :param full_path: Full path on the assumed ESP mountpoint.
+            :param content: The bytes that would be written.
+
+            :returns: The argv list, or ``None``.
+        """
+        channel = self._select_file_channel()
+        if channel == _FILE_CHANNEL_OPERATOR:
+            rtnval: Optional[list[str]] = None
+        elif channel == _FILE_CHANNEL_BINARY_STDIN:
+            rtnval = self._build_binary_write_command(full_path=full_path)
+        elif self._host_os in (HOST_OS_LINUX, HOST_OS_DARWIN):
             rtnval = self._build_posix_binary_write_command(
                 full_path=full_path,
             )
