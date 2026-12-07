@@ -1,6 +1,6 @@
 [project]
 name = "codecraftai-sysman-uefi"
-version = "1.4.0"
+version = "1.5.0"
 description = "Code Craft AI - System Management UEFI"
 readme = "README.rst"
 license = "LicenseRef-CodeCraftAI-Source-Available"
@@ -19,7 +19,7 @@ dependencies = [
     "codecraftai-foundations>=1.4.0,<2.0.0",
     "codecraftai-credentials>=1.0.0,<2.0.0",
     "codecraftai-dataprofiles>=1.0.0,<2.0.0",
-    "codecraftai-interop>=1.0.0,<2.0.0",
+    "codecraftai-interop>=1.0.0,<3.0.0",
     "codecraftai-protocol-uefi>=1.0.0,<2.0.0",
     "codecraftai-sysman-common>=1.0.0,<2.0.0",
 ]

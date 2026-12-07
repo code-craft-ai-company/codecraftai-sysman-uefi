@@ -457,14 +457,14 @@ files = [
 
 [[package]]
 name = "codecraftai-foundations"
-version = "1.4.0"
+version = "1.5.0"
 description = "Code Craft AI - Foundations Package"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main", "dev"]
 files = [
-    {file = "codecraftai_foundations-1.4.0-py3-none-any.whl", hash = "sha256:ea9fd6ce6d8d892de445f96e6a2f2455e7aafb054d204bb4fbb16251ad43352c"},
-    {file = "codecraftai_foundations-1.4.0.tar.gz", hash = "sha256:362d71ea3bd60c1ee2443e3d1ab7a853fec19ed0d554deebfe3262ea95f2be84"},
+    {file = "codecraftai_foundations-1.5.0-py3-none-any.whl", hash = "sha256:f71ebeab2a309cfdcf1af7e4cb8d461cb3a89b80464f4307e8133df06fc667e3"},
+    {file = "codecraftai_foundations-1.5.0.tar.gz", hash = "sha256:33b0475e9a6d193f5f751bf02a7e5082d680ac3e6756bd690b94a99ef067a4a2"},
 ]
 
 [[package]]
@@ -492,28 +492,28 @@ websocket = ["websocket-client (>=1.8.0,<2.0.0)"]
 
 [[package]]
 name = "codecraftai-interop"
-version = "1.6.0"
+version = "2.0.0"
 description = "Code Craft AI - Interop Package"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 files = [
-    {file = "codecraftai_interop-1.6.0-py3-none-any.whl", hash = "sha256:6dcbd2e1aad317897d5e1877d4dbdf88af1f9ba7f89acef87086a1fd51ba1103"},
-    {file = "codecraftai_interop-1.6.0.tar.gz", hash = "sha256:6a358a7c515a50e17a43ac9385a5fe5e85e7077b2551e575177568b1ecd5c8d8"},
+    {file = "codecraftai_interop-2.0.0-py3-none-any.whl", hash = "sha256:0c5def3b76863ddfad1fc395fbd0eecf518f6897c4718424e91a4b07b15ea9b4"},
+    {file = "codecraftai_interop-2.0.0.tar.gz", hash = "sha256:6d0665a5a187c44182cdaa781171a3171f62ad1163c2f5d1b7d1ca2b2ebcf332"},
 ]
 
 [package.dependencies]
 click = ">=8.2.1,<9.0.0"
 codecraftai-credentials = ">=1.0.0,<2.0.0"
-codecraftai-foundations = ">=1.0.0,<2.0.0"
+codecraftai-foundations = ">=1.5.0,<2.0.0"
 codecraftai-integration-runtime = ">=1.0.0,<2.0.0"
 codecraftai-networking = ">=1.0.0,<2.0.0"
+codecraftai-protocol-ssh = ">=1.10.1,<2.0.0"
 codecraftai-restclient-base = ">=1.0.0,<2.0.0"
 codecraftai-runtime = ">=1.0.0,<2.0.0"
 codecraftai-testbase = ">=1.0.0,<2.0.0"
 codecraftai-this-app = ">=1.0.0,<2.0.0"
 codecraftai-xmodules = ">=1.4.1,<2.0.0"
-paramiko = ">=4.0.0,<5.0.0"
 psutil = ">=7.2.1,<8.0.0"
 requests = ">=2.32.3,<3.0.0"
 rpyc = ">=6.0.1,<7.0.0"
@@ -532,6 +532,24 @@ files = [
 
 [package.dependencies]
 codecraftai-foundations = ">=1.0.0,<2.0.0"
+
+[[package]]
+name = "codecraftai-protocol-ssh"
+version = "1.10.1"
+description = "Code Craft AI - SSH Protocol"
+optional = false
+python-versions = "<4.0,>=3.10"
+groups = ["main"]
+files = [
+    {file = "codecraftai_protocol_ssh-1.10.1-py3-none-any.whl", hash = "sha256:4a56ab639a1ef083efad513d72866ba4582f59c589f71de31ed90b79b0f6c638"},
+    {file = "codecraftai_protocol_ssh-1.10.1.tar.gz", hash = "sha256:db3616b8a8fbf1642674094a1df88bd479e4eaef5ea3b5390889598b99eea6b8"},
+]
+
+[package.dependencies]
+codecraftai-credentials = ">=1.0.0,<2.0.0"
+codecraftai-foundations = ">=1.5.0,<2.0.0"
+codecraftai-xmodules = ">=1.0.0,<2.0.0"
+cryptography = {version = ">=45.0.5,<51.0.0", extras = ["ssh"]}
 
 [[package]]
 name = "codecraftai-protocol-uefi"
@@ -715,6 +733,7 @@ files = [
 ]
 
 [package.dependencies]
+bcrypt = {version = ">=3.1.5", optional = true, markers = "extra == \"ssh\""}
 cffi = {version = ">=2.0.0", markers = "platform_python_implementation != \"PyPy\""}
 typing-extensions = {version = ">=4.13.2", markers = "python_full_version < \"3.11.0\""}
 
@@ -775,39 +794,6 @@ files = [
 
 [package.extras]
 all = ["coverage (>=7.10.0)", "hypothesis (>=6.141.1)", "mypy (>=1.11.2)", "pytest (>=8.3.2)", "ruff (>=0.16.0)", "ty (>=0.0.37)"]
-
-[[package]]
-name = "invoke"
-version = "3.0.3"
-description = "Pythonic task execution"
-optional = false
-python-versions = ">=3.9"
-groups = ["main"]
-files = [
-    {file = "invoke-3.0.3-py3-none-any.whl", hash = "sha256:f11327165e5cbb89b2ad1d88d3292b5113332c43b8553b494da435d6ec6f5053"},
-    {file = "invoke-3.0.3.tar.gz", hash = "sha256:437b6a622223824380bfb4e64f612711a6b648c795f565efc8625af66fb57f0c"},
-]
-
-[[package]]
-name = "paramiko"
-version = "4.0.0"
-description = "SSH2 protocol library"
-optional = false
-python-versions = ">=3.9"
-groups = ["main"]
-files = [
-    {file = "paramiko-4.0.0-py3-none-any.whl", hash = "sha256:0e20e00ac666503bf0b4eda3b6d833465a2b7aff2e2b3d79a8bba5ef144ee3b9"},
-    {file = "paramiko-4.0.0.tar.gz", hash = "sha256:6a25f07b380cc9c9a88d2b920ad37167ac4667f8d9886ccebd8f90f654b5d69f"},
-]
-
-[package.dependencies]
-bcrypt = ">=3.2"
-cryptography = ">=3.3"
-invoke = ">=2.0"
-pynacl = ">=1.5"
-
-[package.extras]
-gssapi = ["gssapi (>=1.4.1) ; platform_system != \"Windows\"", "pyasn1 (>=0.1.7)", "pywin32 (>=2.1.8) ; platform_system == \"Windows\""]
 
 [[package]]
 name = "plumbum"
@@ -874,48 +860,6 @@ files = [
     {file = "pycparser-3.0-py3-none-any.whl", hash = "sha256:b727414169a36b7d524c1c3e31839a521725078d7b2ff038656844266160a992"},
     {file = "pycparser-3.0.tar.gz", hash = "sha256:600f49d217304a5902ac3c37e1281c9fe94e4d0489de643a9504c5cdfdfc6b29"},
 ]
-
-[[package]]
-name = "pynacl"
-version = "1.6.2"
-description = "Python binding to the Networking and Cryptography (NaCl) library"
-optional = false
-python-versions = ">=3.8"
-groups = ["main"]
-files = [
-    {file = "pynacl-1.6.2-cp314-cp314t-macosx_10_10_universal2.whl", hash = "sha256:622d7b07cc5c02c666795792931b50c91f3ce3c2649762efb1ef0d5684c81594"},
-    {file = "pynacl-1.6.2-cp314-cp314t-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:d071c6a9a4c94d79eb665db4ce5cedc537faf74f2355e4d502591d850d3913c0"},
-    {file = "pynacl-1.6.2-cp314-cp314t-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:fe9847ca47d287af41e82be1dd5e23023d3c31a951da134121ab02e42ac218c9"},
-    {file = "pynacl-1.6.2-cp314-cp314t-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:04316d1fc625d860b6c162fff704eb8426b1a8bcd3abacea11142cbd99a6b574"},
-    {file = "pynacl-1.6.2-cp314-cp314t-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:44081faff368d6c5553ccf55322ef2819abb40e25afaec7e740f159f74813634"},
-    {file = "pynacl-1.6.2-cp314-cp314t-manylinux_2_34_aarch64.whl", hash = "sha256:a9f9932d8d2811ce1a8ffa79dcbdf3970e7355b5c8eb0c1a881a57e7f7d96e88"},
-    {file = "pynacl-1.6.2-cp314-cp314t-manylinux_2_34_x86_64.whl", hash = "sha256:bc4a36b28dd72fb4845e5d8f9760610588a96d5a51f01d84d8c6ff9849968c14"},
-    {file = "pynacl-1.6.2-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:3bffb6d0f6becacb6526f8f42adfb5efb26337056ee0831fb9a7044d1a964444"},
-    {file = "pynacl-1.6.2-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:2fef529ef3ee487ad8113d287a593fa26f48ee3620d92ecc6f1d09ea38e0709b"},
-    {file = "pynacl-1.6.2-cp314-cp314t-win32.whl", hash = "sha256:a84bf1c20339d06dc0c85d9aea9637a24f718f375d861b2668b2f9f96fa51145"},
-    {file = "pynacl-1.6.2-cp314-cp314t-win_amd64.whl", hash = "sha256:320ef68a41c87547c91a8b58903c9caa641ab01e8512ce291085b5fe2fcb7590"},
-    {file = "pynacl-1.6.2-cp314-cp314t-win_arm64.whl", hash = "sha256:d29bfe37e20e015a7d8b23cfc8bd6aa7909c92a1b8f41ee416bbb3e79ef182b2"},
-    {file = "pynacl-1.6.2-cp38-abi3-macosx_10_10_universal2.whl", hash = "sha256:c949ea47e4206af7c8f604b8278093b674f7c79ed0d4719cc836902bf4517465"},
-    {file = "pynacl-1.6.2-cp38-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:8845c0631c0be43abdd865511c41eab235e0be69c81dc66a50911594198679b0"},
-    {file = "pynacl-1.6.2-cp38-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:22de65bb9010a725b0dac248f353bb072969c94fa8d6b1f34b87d7953cf7bbe4"},
-    {file = "pynacl-1.6.2-cp38-abi3-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:46065496ab748469cdd999246d17e301b2c24ae2fdf739132e580a0e94c94a87"},
-    {file = "pynacl-1.6.2-cp38-abi3-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:8a66d6fb6ae7661c58995f9c6435bda2b1e68b54b598a6a10247bfcdadac996c"},
-    {file = "pynacl-1.6.2-cp38-abi3-manylinux_2_34_aarch64.whl", hash = "sha256:26bfcd00dcf2cf160f122186af731ae30ab120c18e8375684ec2670dccd28130"},
-    {file = "pynacl-1.6.2-cp38-abi3-manylinux_2_34_x86_64.whl", hash = "sha256:c8a231e36ec2cab018c4ad4358c386e36eede0319a0c41fed24f840b1dac59f6"},
-    {file = "pynacl-1.6.2-cp38-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:68be3a09455743ff9505491220b64440ced8973fe930f270c8e07ccfa25b1f9e"},
-    {file = "pynacl-1.6.2-cp38-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:8b097553b380236d51ed11356c953bf8ce36a29a3e596e934ecabe76c985a577"},
-    {file = "pynacl-1.6.2-cp38-abi3-win32.whl", hash = "sha256:5811c72b473b2f38f7e2a3dc4f8642e3a3e9b5e7317266e4ced1fba85cae41aa"},
-    {file = "pynacl-1.6.2-cp38-abi3-win_amd64.whl", hash = "sha256:62985f233210dee6548c223301b6c25440852e13d59a8b81490203c3227c5ba0"},
-    {file = "pynacl-1.6.2-cp38-abi3-win_arm64.whl", hash = "sha256:834a43af110f743a754448463e8fd61259cd4ab5bbedcf70f9dabad1d28a394c"},
-    {file = "pynacl-1.6.2.tar.gz", hash = "sha256:018494d6d696ae03c7e656e5e74cdfd8ea1326962cc401bcf018f1ed8436811c"},
-]
-
-[package.dependencies]
-cffi = {version = ">=2.0.0", markers = "platform_python_implementation != \"PyPy\" and python_version >= \"3.9\""}
-
-[package.extras]
-docs = ["sphinx (<7)", "sphinx_rtd_theme"]
-tests = ["hypothesis (>=3.27.0)", "pytest (>=7.4.0)", "pytest-cov (>=2.10.1)", "pytest-xdist (>=3.5.0)"]
 
 [[package]]
 name = "pyyaml"
@@ -1071,4 +1015,4 @@ zstd = ["backports-zstd (>=1.0.0) ; python_version < \"3.14\""]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<4.0"
-content-hash = "306c24e32ddf3954822bc8eb5645ad22710e7f030df1e46860d38f4dc6d60bde"
+content-hash = "7593123c706ffaf1632cdb9dd59aa590b33c7a270ec75ef8a12f44fde20cb5dc"
